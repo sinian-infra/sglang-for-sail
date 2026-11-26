@@ -1756,6 +1756,7 @@ class Envs:
     )
     SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
+    SGLANG_OPT_DEEPGEMM_FP4_FUSE_MOE_EPILOGUE = EnvBool(True)
 
     # ===================================================================
     # Top-k kernels
