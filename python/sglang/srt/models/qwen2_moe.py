@@ -760,10 +760,39 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             current_stream.wait_stream(self.alt_stream)
             return router_output, shared_output
 
+        _needs_clone = getattr(self.experts, "inplace", True)
+        _m = hidden_states.shape[0]
+        if (
+            self.shared_expert is not None
+            and not self.enable_shared_expert_fusion
+            and not _SGLANG_EXPERIMENTAL_LORA_OPTI
+            and 6 <= _m <= 24
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import is_ppu_sm89
+
+            if is_ppu_sm89():
+                # On 39-SM PPU SM89+, running the lightweight router uncontended
+                # before overlapping shared_expert with the routed experts avoids
+                # SM oversubscription on moe_router + _router_triton_kernel.
+                router_logits, _ = self.gate(hidden_states)
+                topk_output = self.topk(hidden_states, router_logits)
+                self.alt_stream.wait_stream(current_stream)
+                _se_in = hidden_states.clone() if _needs_clone else hidden_states
+                router_output = self.experts(hidden_states, topk_output)
+                with torch.cuda.stream(self.alt_stream):
+                    shared_output = self._forward_shared_experts(
+                        _se_in, apply_gate=not use_fused_gate
+                    )
+                current_stream.wait_stream(self.alt_stream)
+                if shared_output is not None:
+                    shared_output.record_stream(current_stream)
+                return router_output, shared_output
+
         self.alt_stream.wait_stream(current_stream)
+        _se_in = hidden_states.clone() if _needs_clone else hidden_states
         shared_output = (
             self._forward_shared_experts(
-                hidden_states.clone(), apply_gate=not use_fused_gate
+                _se_in, apply_gate=not use_fused_gate
             )
             if self.shared_expert is not None
             else None

@@ -391,6 +391,18 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             fused_sigmoid_gating_delta_rule_forward_k_last_packed,
         )
 
+        _cache = getattr(
+            fused_sigmoid_gating_delta_rule_update, "_ppu_cu_seqlens_cache", None
+        )
+        if _cache is None:
+            _cache = {}
+            fused_sigmoid_gating_delta_rule_update._ppu_cu_seqlens_cache = _cache
+        _ckey = (B, a.device)
+        _cu_seqlens = _cache.get(_ckey)
+        if _cu_seqlens is None:
+            _cu_seqlens = torch.arange(B + 1, device=a.device, dtype=torch.int32)
+            _cache[_ckey] = _cu_seqlens
+
         out = fused_sigmoid_gating_delta_rule_forward_k_last_packed(
             mixed_qkv,
             a,
@@ -404,7 +416,7 @@ def fused_recurrent_gated_delta_rule_packed_decode(
             ssm_state_indices,
             out,
             True,
-            torch.arange(B + 1, device=a.device, dtype=torch.int32),
+            _cu_seqlens,
             False,
         )
         logger.info_once(

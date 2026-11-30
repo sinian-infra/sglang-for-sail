@@ -2932,6 +2932,31 @@ class MHATokenToKVPool(KVCache):
             )
             return
 
+        if (
+            cache_k.dtype == torch.bfloat16
+            and self.dtype == torch.float8_e4m3fn
+            and k_scale is None
+            and v_scale is None
+            and dcp_kv_mask is None
+            and not self.use_hnd
+            and self.kv_cache_layout != "vectorized_5d"
+            and self.head_dim == self.v_head_dim
+            and cache_k.shape[0] <= 256
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import (
+                try_ppu_fused_cast_fp8_store_kv,
+            )
+
+            _lidx = layer_id - self.start_layer
+            if try_ppu_fused_cast_fp8_store_kv(
+                cache_k,
+                cache_v,
+                self.k_buffer[_lidx],
+                self.v_buffer[_lidx],
+                loc,
+            ):
+                return
+
         if cache_k.dtype != self.dtype:
             if k_scale is not None:
                 cache_k.div_(k_scale)

@@ -216,6 +216,24 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
             dtype=torch.bfloat16,
             device=x.device,
         )
+    if m == 1 and weight.shape[0] >= 100000:
+        _pad_cache = getattr(_ppu_bf16_dense_linear, "_m2_pad_cache", None)
+        if _pad_cache is None:
+            _pad_cache = {}
+            _ppu_bf16_dense_linear._m2_pad_cache = _pad_cache
+        _pkey = (x.device, x_shapes[-1])
+        _x2 = _pad_cache.get(_pkey)
+        if _x2 is None:
+            _x2 = torch.zeros((2, x_shapes[-1]), dtype=torch.bfloat16, device=x.device)
+            _pad_cache[_pkey] = _x2
+        _x2[:1].copy_(x.view(1, x_shapes[-1]))
+        _out2 = torch.empty((2, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+        try:
+            _ppu_gemm_nt_bf16(_x2, weight, _out2)
+            _PPU_BF16_DENSE_STATS["hit"] += 1
+            return _out2[:1].view(*x_shapes[:-1], weight.shape[0])
+        except Exception:
+            pass
     out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
     try:
         _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)

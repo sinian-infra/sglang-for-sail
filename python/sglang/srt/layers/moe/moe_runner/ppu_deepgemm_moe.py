@@ -413,6 +413,20 @@ def _try_ppu_sm89_bf16_small_m_moe(
     ):
         return False
 
+    if M <= 2 and _PPU_SM89_NUM_SMS == 39:
+        from sglang.kernels.ops.ppu_decode_kernels import ppu_moe_gemv_bf16
+
+        if ppu_moe_gemv_bf16(
+            hidden_states,
+            w1,
+            w2,
+            topk_ids,
+            topk_weights,
+            out_hidden_states,
+            float(routed_scaling_factor),
+        ):
+            return True
+
     mid = torch.empty((M, TOPK, I), device=hidden_states.device, dtype=torch.bfloat16)
     if M <= 2:
         _ppu_bf16_moe_gemv1_silu_kernel[(I // 8, M * TOPK)](

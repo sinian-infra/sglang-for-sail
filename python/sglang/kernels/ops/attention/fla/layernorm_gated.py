@@ -526,6 +526,23 @@ class RMSNorm(torch.nn.Module):
                 x, self.weight, z, self.eps
             )
         else:
+            if (
+                z is not None
+                and self.bias is None
+                and self.group_size is None
+                and self.norm_before_gate
+                and self.activation == "swish"
+                and x.shape[-1] == 128
+                and x.dtype == torch.bfloat16
+                and x.numel() <= 128 * 32 * 128
+            ):
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    try_ppu_rmsnorm_gated_128,
+                )
+
+                _ppu_out = try_ppu_rmsnorm_gated_128(x, z, self.weight, self.eps)
+                if _ppu_out is not None:
+                    return _ppu_out
             return layernorm_fn(
                 x,
                 self.weight,
