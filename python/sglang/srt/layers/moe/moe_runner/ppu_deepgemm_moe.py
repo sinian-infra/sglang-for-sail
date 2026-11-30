@@ -168,6 +168,8 @@ def _get_ppu_sm89_bf16_g2_plan(
         except Exception:
             _PPU_SM89_NUM_SMS = 0
 
+    if _PPU_SM89_NUM_SMS == 39 and 512 <= num_tokens <= 2048 and inter_dim >= 256 and hidden_dim >= 1024:
+        return num_tokens_padded, [39, 128, 128, 64, 64, 64, 2, 0, 128, 0]
     if _PPU_SM89_NUM_SMS <= 0 or num_tokens < 2 or num_tokens > 128:
         return num_tokens_padded, None
 
@@ -198,12 +200,14 @@ def _get_ppu_sm89_bf16_g1_config(
             _PPU_SM89_NUM_SMS = 0
     if _PPU_SM89_NUM_SMS != 39 or n_dim < 512 or k_dim < 1024:
         return None
-    if num_tokens <= 4:
-        return [39, 16, 64, 64, 16, 16, 3]
-    if num_tokens <= 16:
-        return [39, 16, 64, 128, 16, 32, 2]
+    if num_tokens <= 32:
+        return [39, 16, 64, 64, 16, 32, 3]
+    if num_tokens <= 64:
+        return [39, 16, 128, 64, 16, 64, 2]
     if num_tokens <= 128:
-        return [39, 16, 64, 64, 16, 32, 2]
+        return [39, 16, 128, 64, 16, 64, 3]
+    if 512 <= num_tokens <= 2048:
+        return [39, 64, 128, 64, 32, 64, 3]
     return None
 
 
@@ -386,7 +390,7 @@ def _try_ppu_sm89_bf16_small_m_moe(
         except Exception:
             _PPU_SM89_NUM_SMS = 0
     M, H = hidden_states.shape
-    if _PPU_SM89_NUM_SMS <= 0 or M < 1 or M > 2:
+    if _PPU_SM89_NUM_SMS <= 0 or M != 1:
         return False
     _, N2, K1 = w1.shape
     I = N2 // 2
@@ -1191,6 +1195,7 @@ def deep_moe_impl_fused(
         (num_tokens_padded, N), device=hidden_states.device, dtype=torch.bfloat16
     )
 
+    _ppu_g2_fused_meta = None
     if use_fused_path:
         # ── fused path: moe_align + GEMM1 fused (gather read) ──
 
@@ -1237,9 +1242,45 @@ def deep_moe_impl_fused(
             )
         else:
             _bf16_g1_cfg = _get_ppu_sm89_bf16_g1_config(num_tokens, N, K)
-            m_rows, inv_perm, expert_ids = grouped_gemm_nt_bf16bf16bf16_fused(
-                hidden_states, w1, out1, topk_ids, _bf16_g1_cfg
-            )
+            if (
+                _bf16_g1_cfg is not None
+                and _PPU_SM89_NUM_SMS == 39
+                and 2 <= num_tokens <= 128
+                and N == 1024
+                and K == 2048
+                and activation == "silu"
+                and gemm1_limit is None
+                and swiglu_limit is None
+                and b1 is None
+                and b2 is None
+                and not torch.compiler.is_compiling()
+            ):
+                (
+                    _g1_cfg_list,
+                    m_rows,
+                    _eids_cs,
+                    _sids,
+                    _aligned_blks,
+                    inv_perm,
+                    expert_ids,
+                ) = deep_gemm_wrapper.moe_align_block_size(
+                    hidden_states, w1, topk_ids, configs=tuple(_bf16_g1_cfg)
+                )
+                deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused(
+                    hidden_states,
+                    w1,
+                    out1,
+                    m_rows,
+                    _eids_cs,
+                    _sids,
+                    _aligned_blks,
+                    _g1_cfg_list,
+                )
+                _ppu_g2_fused_meta = (_eids_cs, _aligned_blks)
+            else:
+                m_rows, inv_perm, expert_ids = grouped_gemm_nt_bf16bf16bf16_fused(
+                    hidden_states, w1, out1, topk_ids, _bf16_g1_cfg
+                )
 
         num_recv_tokens_per_expert = m_rows
         inv_perm = inv_perm.view(num_tokens, top_k)
@@ -1398,27 +1439,53 @@ def deep_moe_impl_fused(
             _is_pure_bf16_g2 = not (
                 use_int8 or use_fp8 or use_mxfp4 or use_w4a16 or use_mxfp4_w4a8
             )
-            if _is_pure_bf16_g2:
-                _bf16_g2_rows, _bf16_g2_cfg = _get_ppu_sm89_bf16_g2_plan(
-                    num_tokens, num_tokens_padded, N // 2, K
+            _ppu_g2_sids = None
+            if _is_pure_bf16_g2 and _ppu_g2_fused_meta is not None:
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    try_ppu_silu_mul_and_g2_sids_512,
                 )
-            else:
-                _bf16_g2_rows, _bf16_g2_cfg = num_tokens_padded, None
 
-            if _bf16_g2_rows > num_tokens_padded:
-                out2 = torch.empty(
-                    (_bf16_g2_rows, N // 2),
-                    device=hidden_states.device,
-                    dtype=torch.bfloat16,
-                )
-                silu_and_mul(out1, out2[:num_tokens_padded])
-            else:
+                _eids_cs, _aligned_blks = _ppu_g2_fused_meta
                 out2 = torch.empty(
                     (num_tokens_padded, N // 2),
                     device=hidden_states.device,
                     dtype=torch.bfloat16,
                 )
-                silu_and_mul(out1, out2)
+                _g2_sids_buf = torch.empty(
+                    (_eids_cs.shape[0] * 16,),
+                    device=hidden_states.device,
+                    dtype=torch.int32,
+                )
+                if try_ppu_silu_mul_and_g2_sids_512(
+                    out1, out2, _eids_cs, _aligned_blks, _g2_sids_buf, 16
+                ):
+                    _ppu_g2_sids = _g2_sids_buf
+                    _bf16_g2_rows, _bf16_g2_cfg = num_tokens_padded, None
+                else:
+                    _ppu_g2_fused_meta = None
+
+            if _ppu_g2_sids is None:
+                if _is_pure_bf16_g2:
+                    _bf16_g2_rows, _bf16_g2_cfg = _get_ppu_sm89_bf16_g2_plan(
+                        num_tokens, num_tokens_padded, N // 2, K
+                    )
+                else:
+                    _bf16_g2_rows, _bf16_g2_cfg = num_tokens_padded, None
+
+                if _bf16_g2_rows > num_tokens_padded:
+                    out2 = torch.empty(
+                        (_bf16_g2_rows, N // 2),
+                        device=hidden_states.device,
+                        dtype=torch.bfloat16,
+                    )
+                    silu_and_mul(out1, out2[:num_tokens_padded])
+                else:
+                    out2 = torch.empty(
+                        (num_tokens_padded, N // 2),
+                        device=hidden_states.device,
+                        dtype=torch.bfloat16,
+                    )
+                    silu_and_mul(out1, out2)
 
         if use_int8:
             a, a_scale = per_token_quant_int8(out2)
@@ -1475,25 +1542,70 @@ def deep_moe_impl_fused(
             a, w2, w2_scale, out3, expert_ids, num_recv_tokens_per_expert
         )
     else:
-        _g2_expert_ids = expert_ids
-        _g2_cfg = locals().get("_bf16_g2_cfg", None)
-        if _g2_out_rows > num_tokens_padded:
-            _g2_expert_ids = _get_padded_g2_expert_ids(expert_ids, _g2_out_rows)
-        grouped_gemm_nt_bf16bf16bf16_nopad(
-            a, w2, out3, _g2_expert_ids, num_recv_tokens_per_expert, _g2_cfg
-        )
+        _ppu_g2_sids_val = locals().get("_ppu_g2_sids", None)
+        if _ppu_g2_sids_val is not None and _ppu_g2_fused_meta is not None:
+            _eids_cs, _aligned_blks = _ppu_g2_fused_meta
+            _g2_fused_cfg = (
+                (39, 16, 128, 64, 16, 64, 2)
+                if (num_tokens <= 4 or (24 <= num_tokens <= 40) or num_tokens >= 96)
+                else (39, 16, 64, 64, 16, 32, 2)
+            )
+            deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused(
+                a,
+                w2,
+                out3,
+                num_recv_tokens_per_expert,
+                _eids_cs,
+                _ppu_g2_sids_val,
+                _aligned_blks,
+                _g2_fused_cfg,
+            )
+        else:
+            _g2_expert_ids = expert_ids
+            _g2_cfg = locals().get("_bf16_g2_cfg", None)
+            if _g2_out_rows > num_tokens_padded:
+                _g2_expert_ids = _get_padded_g2_expert_ids(expert_ids, _g2_out_rows)
+            grouped_gemm_nt_bf16bf16bf16_nopad(
+                a, w2, out3, _g2_expert_ids, num_recv_tokens_per_expert, _g2_cfg
+            )
 
     if nvtx_pushed:
         th_nvtx_range_pop()
 
-    ep_gather(
-        input_tensor=out3[:num_tokens_padded] if _g2_out_rows > num_tokens_padded else out3,
-        recv_topk_ids=topk_ids,
-        recv_topk_weight=topk_weights,
-        input_index=inv_perm,
-        output_tensor=out_hidden_states,
-        routed_scaling_factor=routed_scaling_factor,
-    )
+    _ep_in = out3[:num_tokens_padded] if _g2_out_rows > num_tokens_padded else out3
+    _did_fused_ep = False
+    if _PPU_SM89_NUM_SMS == 39:
+        from sglang.kernels.ops.ppu_decode_kernels import (
+            consume_pending_shared_gate,
+            try_ppu_fused_ep_gather_shared_gate_add,
+        )
+
+        _pending_sg = consume_pending_shared_gate()
+        if _pending_sg is not None:
+            _alt_s, _sg_hid, _sg_w, _sg_sh_o, _sg_flag = _pending_sg
+            torch.cuda.current_stream().wait_stream(_alt_s)
+            if try_ppu_fused_ep_gather_shared_gate_add(
+                _ep_in,
+                topk_ids,
+                topk_weights,
+                inv_perm,
+                _sg_hid,
+                _sg_w,
+                _sg_sh_o,
+                out_hidden_states,
+                float(routed_scaling_factor or 1.0),
+            ):
+                _sg_flag[0] = True
+                _did_fused_ep = True
+    if not _did_fused_ep:
+        ep_gather(
+            input_tensor=_ep_in,
+            recv_topk_ids=topk_ids,
+            recv_topk_weight=topk_weights,
+            input_index=inv_perm,
+            output_tensor=out_hidden_states,
+            routed_scaling_factor=routed_scaling_factor,
+        )
 
     if _nvtx_moe_pushed:
         th_nvtx_range_pop()

@@ -1066,6 +1066,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
+        if (
+            use_fused_proj_conv
+            and forward_batch.forward_mode.is_decode()
+            and not _fp8_tuple_input(self.out_proj, projected_states_qkvz.shape[0])
+            and getattr(self.norm, "activation", "silu") in ("silu", "swish")
+            and getattr(self.norm, "norm_before_gate", True)
+        ):
+            self.attn._ppu_fused_norm = (self.norm.weight, self.norm.eps)
+        else:
+            self.attn._ppu_fused_norm = None
+
         attn_result = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
@@ -1078,6 +1089,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                     "Fused GDN projection/Conv1D backend must return (core_attn_out, z)"
                 )
             core_attn_out, z = attn_result
+            if z is None:
+                # Fused PPU GDN decode + RMSNormGated128 already applied.
+                core_attn_out = core_attn_out.reshape(core_attn_out.shape[0], -1)
+                output, _ = self.out_proj(core_attn_out)
+                return output
         else:
             core_attn_out = attn_result
         assert z is not None
@@ -1227,11 +1243,43 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
-                hidden_states = self.mlp(
-                    hidden_states,
-                    forward_batch,
-                    defer_finalize=ffn_exit.defer_moe_finalize,
-                )
+                _armed_norm = False
+                _next_norm = getattr(self, "_ppu_next_norm", None)
+                if (
+                    _next_norm is not None
+                    and not ffn_exit.defer_moe_finalize
+                    and not kwargs.get("_disable_post_moe_norm", False)
+                    and isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.ndim == 2
+                    and 1 <= hidden_states.shape[0] <= 128
+                    and hidden_states.shape[1] == 2048
+                    and hidden_states.dtype == torch.bfloat16
+                ):
+                    _rs = getattr(forward_batch, "residual_stream", None)
+                    _res = _rs.residual if (_rs is not None and _rs.pending is None) else None
+                    if (
+                        _res is not None
+                        and _res.shape == hidden_states.shape
+                        and _res.dtype == torch.bfloat16
+                        and _res.is_contiguous()
+                    ):
+                        from sglang.kernels.ops.ppu_decode_kernels import (
+                            clear_pending_post_moe_norm,
+                            set_pending_post_moe_norm,
+                        )
+                        set_pending_post_moe_norm(
+                            (_res, _next_norm.weight.data, float(_next_norm.variance_epsilon), _next_norm)
+                        )
+                        _armed_norm = True
+                try:
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        forward_batch,
+                        defer_finalize=ffn_exit.defer_moe_finalize,
+                    )
+                finally:
+                    if _armed_norm:
+                        clear_pending_post_moe_norm()
             else:
                 hidden_states = self.mlp(hidden_states)
         return ffn_exit.finish(hidden_states)
@@ -1627,13 +1675,91 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         forward_batch: ForwardBatch,
     ) -> torch.Tensor:
         """Full attention forward pass."""
-        q, k, v, gate = self._prepare_qkv_gate(
-            positions=positions,
-            hidden_states=hidden_states,
-            forward_batch=forward_batch,
-        )
+        _did_ppu_fused_qk = False
+        _kv_pool = getattr(forward_batch, "token_to_kv_pool", None)
+        if _kv_pool is None:
+            from sglang.srt.layers.radix_attention import get_attn_backend
+            _ab = get_attn_backend()
+            _kv_pool = getattr(_ab, "token_to_kv_pool", None) if _ab is not None else None
+        if (
+            _is_cuda
+            and self.attn_output_gate
+            and forward_batch.forward_mode.is_decode()
+            and positions.ndim in (1, 2)
+            and self.num_heads == 16
+            and self.num_kv_heads == 2
+            and self.head_dim == 256
+            and self.rotary_emb.rotary_dim == 64
+            and self.attn.k_scale is None
+            and self.attn.v_scale is None
+            and not getattr(self.attn, "is_cross_attention", False)
+            and forward_batch.out_cache_loc is not None
+            and _kv_pool is not None
+            and getattr(_kv_pool, "dtype", None) == torch.float8_e4m3fn
+            and not getattr(_kv_pool, "use_hnd", False)
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import (
+                is_ppu_sm89,
+                try_ppu_qk_norm_rope_gate_fp8_store_kv,
+            )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+            if is_ppu_sm89():
+                _ax_i32 = None
+                if positions.ndim == 2:
+                    _ax_i32 = getattr(self, "_ppu_axis_map_i32", None)
+                    if _ax_i32 is None:
+                        _raw_ax = getattr(self.rotary_emb, "axis_map", None)
+                        if _raw_ax is not None:
+                            _ax_i32 = _raw_ax.to(
+                                device=hidden_states.device, dtype=torch.int32
+                            ).contiguous()
+                            self._ppu_axis_map_i32 = _ax_i32
+                k_buf, v_buf = _kv_pool.get_kv_buffer(self.attn.layer_id)
+                _write_loc = getattr(forward_batch, "full_out_cache_loc", None)
+                if _write_loc is None:
+                    _write_loc = forward_batch.out_cache_loc
+                if (
+                    k_buf.ndim == 3
+                    and k_buf.shape[1:] == (2, 256)
+                    and k_buf.dtype == torch.float8_e4m3fn
+                    and k_buf.is_contiguous()
+                    and v_buf.is_contiguous()
+                    and (positions.ndim == 1 or _ax_i32 is not None)
+                ):
+                    qkv, _ = self.qkv_proj(hidden_states)
+                    _res = try_ppu_qk_norm_rope_gate_fp8_store_kv(
+                        qkv,
+                        self.q_norm.weight.data,
+                        self.k_norm.weight.data,
+                        self.rotary_emb.cos_sin_cache,
+                        positions,
+                        _write_loc,
+                        k_buf,
+                        v_buf,
+                        self.q_norm.variance_epsilon,
+                        mrope_axis_map_i32=_ax_i32,
+                    )
+                    if _res is not None:
+                        q_fp8, gate_out = _res
+                        _bs = hidden_states.shape[0]
+                        gate = gate_out.view(_bs, -1)
+                        attn_output = self.attn(
+                            q_fp8.view(_bs, -1),
+                            None,
+                            None,
+                            forward_batch,
+                            save_kv_cache=False,
+                        )
+                        _did_ppu_fused_qk = True
+
+        if not _did_ppu_fused_qk:
+            q, k, v, gate = self._prepare_qkv_gate(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+            )
+
+            attn_output = self.attn(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
@@ -1675,11 +1801,43 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
-                hidden_states = self.mlp(
-                    hidden_states,
-                    forward_batch,
-                    defer_finalize=ffn_exit.defer_moe_finalize,
-                )
+                _armed_norm = False
+                _next_norm = getattr(self, "_ppu_next_norm", None)
+                if (
+                    _next_norm is not None
+                    and not ffn_exit.defer_moe_finalize
+                    and not kwargs.get("_disable_post_moe_norm", False)
+                    and isinstance(hidden_states, torch.Tensor)
+                    and hidden_states.ndim == 2
+                    and 1 <= hidden_states.shape[0] <= 128
+                    and hidden_states.shape[1] == 2048
+                    and hidden_states.dtype == torch.bfloat16
+                ):
+                    _rs = getattr(forward_batch, "residual_stream", None)
+                    _res = _rs.residual if (_rs is not None and _rs.pending is None) else None
+                    if (
+                        _res is not None
+                        and _res.shape == hidden_states.shape
+                        and _res.dtype == torch.bfloat16
+                        and _res.is_contiguous()
+                    ):
+                        from sglang.kernels.ops.ppu_decode_kernels import (
+                            clear_pending_post_moe_norm,
+                            set_pending_post_moe_norm,
+                        )
+                        set_pending_post_moe_norm(
+                            (_res, _next_norm.weight.data, float(_next_norm.variance_epsilon), _next_norm)
+                        )
+                        _armed_norm = True
+                try:
+                    hidden_states = self.mlp(
+                        hidden_states,
+                        forward_batch,
+                        defer_finalize=ffn_exit.defer_moe_finalize,
+                    )
+                finally:
+                    if _armed_norm:
+                        clear_pending_post_moe_norm()
             else:
                 hidden_states = self.mlp(hidden_states)
         return ffn_exit.finish(hidden_states)
@@ -1863,6 +2021,15 @@ class Qwen3_5ForCausalLM(nn.Module):
             self.norm = PPMissingLayer()
 
         self.layers_to_capture = []
+        if (
+            _is_ppu_sm89
+            and self.pp_group.world_size == 1
+            and get_parallel().tp_size == 1
+            and len(self.layers) > 0
+        ):
+            for _i in range(len(self.layers) - 1):
+                self.layers[_i]._ppu_next_norm = self.layers[_i + 1].input_layernorm
+            self.layers[-1]._ppu_next_norm = self.norm
 
     def _build_embed_tokens(self, config: Qwen3_5TextConfig) -> nn.Module:
         """Embedding sharding hook for models reusing this backbone."""
@@ -1950,6 +2117,11 @@ class Qwen3_5ForCausalLM(nn.Module):
             with get_global_expert_distribution_recorder().with_current_layer(
                 layer_idx
             ):
+                _has_ds = (
+                    input_deepstack_embeds is not None
+                    and input_deepstack_embeds.numel() > 0
+                    and layer_idx < 3
+                )
                 hidden_states = layer(
                     positions=positions,
                     hidden_states=hidden_states,
@@ -1957,6 +2129,12 @@ class Qwen3_5ForCausalLM(nn.Module):
                     captured_last_layer_outputs=aux_hidden_states
                     if getattr(layer, "_is_layer_to_capture", False)
                     else None,
+                    _disable_post_moe_norm=_has_ds
+                    or getattr(layer, "_is_layer_to_capture", False)
+                    or (
+                        layer_idx + 1 < self.end_layer
+                        and getattr(self.layers[layer_idx + 1], "_is_layer_to_capture", False)
+                    ),
                 )
 
             # Process deepstack embeddings if provided

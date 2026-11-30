@@ -785,19 +785,82 @@ class GDNAttnBackend(MambaAttnBackendBase):
                         conv_state_indices=ref_indices,
                     )
 
-                mixed_qkv, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
-                    projected_qkvz,
-                    projected_ba,
-                    conv_states,
-                    layer.conv_weights,
-                    layer.bias,
-                    cache_indices,
-                    qkv_dim=qkv_dim,
-                    v_dim=layer.v_dim,
-                    num_v_heads=layer.num_v_heads,
-                    head_v_dim=layer.head_v_dim,
-                    activation=layer.activation,
-                )
+                _ppu_norm = getattr(layer, "_ppu_fused_norm", None)
+                if (
+                    _ppu_norm is not None
+                    and not verify_real_tensors
+                    and replayssm_write_pos is None
+                    and layer.activation == "silu"
+                    and conv_states.ndim == 3
+                    and ssm_states.ndim == 4
+                ):
+                    from sglang.kernels.ops.ppu_decode_kernels import (
+                        try_ppu_gdn_3in1_decode,
+                    )
+
+                    _ppu_3in1_out = try_ppu_gdn_3in1_decode(
+                        projected_qkvz,
+                        projected_ba,
+                        conv_states,
+                        layer.conv_weights,
+                        layer.bias,
+                        layer.A_log,
+                        layer.dt_bias,
+                        _ppu_norm[0],
+                        ssm_states,
+                        cache_indices,
+                        layer.head_k_dim**-0.5,
+                        float(_ppu_norm[1]),
+                    )
+                    if _ppu_3in1_out is not None:
+                        self._track_mamba_state_decode(
+                            forward_batch,
+                            conv_states,
+                            ssm_states,
+                            cache_indices,
+                            layer.layer_id,
+                        )
+                        return (_ppu_3in1_out, None)
+
+                _ppu_conv_res = None
+                if (
+                    not verify_real_tensors
+                    and layer.activation == "silu"
+                    and qkv_dim == 8192
+                    and layer.v_dim == 4096
+                    and layer.num_v_heads == 32
+                    and layer.head_v_dim == 128
+                ):
+                    from sglang.kernels.ops.ppu_decode_kernels import (
+                        is_ppu_sm89,
+                        try_ppu_qkvzba_conv1d_update,
+                    )
+
+                    if is_ppu_sm89():
+                        _ppu_conv_res = try_ppu_qkvzba_conv1d_update(
+                            projected_qkvz,
+                            projected_ba,
+                            conv_states,
+                            layer.conv_weights,
+                            layer.bias,
+                            cache_indices,
+                        )
+                if _ppu_conv_res is not None:
+                    mixed_qkv, z, b, a = _ppu_conv_res
+                else:
+                    mixed_qkv, z, b, a = fused_qkvzba_causal_conv1d_update_contiguous(
+                        projected_qkvz,
+                        projected_ba,
+                        conv_states,
+                        layer.conv_weights,
+                        layer.bias,
+                        cache_indices,
+                        qkv_dim=qkv_dim,
+                        v_dim=layer.v_dim,
+                        num_v_heads=layer.num_v_heads,
+                        head_v_dim=layer.head_v_dim,
+                        activation=layer.activation,
+                    )
                 if verify_real_tensors:
                     candidate_state = torch.index_select(
                         conv_states, 0, cache_indices.to(torch.int64)
@@ -860,6 +923,40 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 layer.activation,
                 conv_state_indices=cache_indices,
             )
+
+        _ppu_norm = getattr(layer, "_ppu_fused_norm", None)
+        if (
+            return_z
+            and _ppu_norm is not None
+            and replayssm_write_pos is None
+            and ssm_states.ndim == 4
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import (
+                try_ppu_gdn_2in1_decode,
+            )
+
+            _ppu_2in1_out = try_ppu_gdn_2in1_decode(
+                mixed_qkv,
+                z,
+                a,
+                b,
+                layer.A_log,
+                layer.dt_bias,
+                _ppu_norm[0],
+                ssm_states,
+                cache_indices,
+                layer.head_k_dim**-0.5,
+                float(_ppu_norm[1]),
+            )
+            if _ppu_2in1_out is not None:
+                self._track_mamba_state_decode(
+                    forward_batch,
+                    conv_states,
+                    ssm_states,
+                    cache_indices,
+                    layer.layer_id,
+                )
+                return (_ppu_2in1_out, None)
 
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.

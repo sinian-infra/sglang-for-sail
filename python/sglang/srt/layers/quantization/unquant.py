@@ -171,16 +171,22 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
     if _PPU_BF16_DENSE_DEVICE_SM >= 89 and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
         m = x.numel() // x.shape[-1]
         if m > 128:
+            if m >= 1024 and (
+                (n in (12288, 9216) and k == 2048)
+                or (n == 2048 and k in (4096, 512))
+                or (m >= 2048 and n == 1024 and k == 2048)
+            ):
+                return True
             return False
-        if 32 <= m <= 128 and 8192 <= n < 65536 and k <= 2048:
+        if 24 <= m <= 128 and 10240 <= n < 65536 and k <= 2048:
+            return False
+        if m >= 96 and 8192 <= n < 65536 and k <= 2048:
             return False
         if m == 1 and n <= 2048 and k <= 2048:
             return False
         if m <= 4 and n < 64:
             return False
-        if m == 64 and n <= 2048 and k <= 2048:
-            return False
-        if 64 <= m <= 128 and ((n <= 256 and k <= 2048) or k <= 512):
+        if 48 <= m <= 128 and ((n <= 256 and k <= 2048) or k <= 512):
             return False
     return True
 
@@ -216,24 +222,33 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
             dtype=torch.bfloat16,
             device=x.device,
         )
-    if m == 1 and weight.shape[0] >= 100000:
-        _pad_cache = getattr(_ppu_bf16_dense_linear, "_m2_pad_cache", None)
-        if _pad_cache is None:
-            _pad_cache = {}
-            _ppu_bf16_dense_linear._m2_pad_cache = _pad_cache
-        _pkey = (x.device, x_shapes[-1])
-        _x2 = _pad_cache.get(_pkey)
-        if _x2 is None:
-            _x2 = torch.zeros((2, x_shapes[-1]), dtype=torch.bfloat16, device=x.device)
-            _pad_cache[_pkey] = _x2
-        _x2[:1].copy_(x.view(1, x_shapes[-1]))
-        _out2 = torch.empty((2, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
-        try:
-            _ppu_gemm_nt_bf16(_x2, weight, _out2)
+    if 1 <= m <= 16 and weight.shape[0] >= 100000 and x_shapes[-1] == 2048:
+        from sglang.kernels.ops.ppu_decode_kernels import try_ppu_lm_head_cutefree
+
+        _out_lm = torch.empty(
+            (m, weight.shape[0]), dtype=torch.bfloat16, device=x.device
+        )
+        if try_ppu_lm_head_cutefree(x.view(m, x_shapes[-1]), weight, _out_lm):
             _PPU_BF16_DENSE_STATS["hit"] += 1
-            return _out2[:1].view(*x_shapes[:-1], weight.shape[0])
-        except Exception:
-            pass
+            return _out_lm.view(*x_shapes[:-1], weight.shape[0])
+    if 1 <= m <= 16:
+        from sglang.kernels.ops.ppu_decode_kernels import try_ppu_dense_cutefree_smallm
+
+        _out_cf = torch.empty(
+            (m, weight.shape[0]), dtype=torch.bfloat16, device=x.device
+        )
+        if try_ppu_dense_cutefree_smallm(x.view(m, x_shapes[-1]), weight, _out_cf):
+            _PPU_BF16_DENSE_STATS["hit"] += 1
+            return _out_cf.view(*x_shapes[:-1], weight.shape[0])
+    if m in (1, 2):
+        from sglang.kernels.ops.ppu_decode_kernels import try_ppu_dense_gemv_smallm
+
+        _out_sm = torch.empty(
+            (m, weight.shape[0]), dtype=torch.bfloat16, device=x.device
+        )
+        if try_ppu_dense_gemv_smallm(x.view(m, x_shapes[-1]), weight, _out_sm):
+            _PPU_BF16_DENSE_STATS["hit"] += 1
+            return _out_sm.view(*x_shapes[:-1], weight.shape[0])
     out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
     try:
         _ppu_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)

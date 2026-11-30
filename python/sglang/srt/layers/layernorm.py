@@ -1140,6 +1140,13 @@ class GemmaRMSNorm(BaseFusedOp):
         if residual is not None:
             if post_residual_addition is not None:
                 residual = residual + post_residual_addition
+            elif x.shape[-1] == 2048 and x.dtype == torch.bfloat16:
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    check_and_clear_done_post_moe_norm,
+                )
+
+                if check_and_clear_done_post_moe_norm(self, x, residual):
+                    return x, residual
             if x.shape[-1] == 2048 and x.dtype == torch.bfloat16:
                 from sglang.kernels.ops.ppu_decode_kernels import (
                     try_ppu_gemma_fused_add_rmsnorm,

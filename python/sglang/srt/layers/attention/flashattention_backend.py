@@ -129,6 +129,22 @@ class FlashAttentionMetadata:
     swa_spec_metadata: Optional[FlashAttentionMetadata] = None
 
 
+def _ppu_sm89_decode_num_splits(
+    is_ppu: bool, batch_size: int, tp_k_head_num: int
+) -> int:
+    if not is_ppu or tp_k_head_num != 2 or batch_size < 1:
+        return 0
+    if batch_size <= 4:
+        return 32
+    if batch_size <= 20:
+        return 8
+    if batch_size <= 48:
+        return 4
+    if batch_size <= 96:
+        return 2
+    return 1
+
+
 class FlashAttentionBackend(AttentionBackend):
     """FlashAttention backend implementation.
 
@@ -351,6 +367,13 @@ class FlashAttentionBackend(AttentionBackend):
             self._decode_uses_static_max_seqlen_k = (
                 runtime_policy.decode_uses_static_max_seqlen_k
             )
+        self._is_ppu_sm89_fa = False
+        try:
+            from sglang.kernels.ops.ppu_decode_kernels import is_ppu_sm89
+
+            self._is_ppu_sm89_fa = is_ppu_sm89()
+        except Exception:
+            pass
         # Set (never getattr'd) so forward_extend can identity-check "is this the
         # full-CG prefill metadata?" to disable the pointer-keyed shear-bias
         # block-schedule cache (see forward_extend rel_bias handling).
@@ -1433,7 +1456,8 @@ class FlashAttentionBackend(AttentionBackend):
                 descale_shape = (logical_batch_size, kv_head_num)
                 k_descale = layer.k_scale.expand(descale_shape)
                 v_descale = layer.v_scale.expand(descale_shape)
-            q = q.to(self.kv_cache_dtype)
+            if q.dtype != self.kv_cache_dtype:
+                q = q.to(self.kv_cache_dtype)
             q_rope = q_rope.to(self.kv_cache_dtype) if q_rope is not None else None
             k_rope = k_rope.to(self.kv_cache_dtype) if k_rope is not None else None
         return q, q_rope, k_rope, k_descale, v_descale
@@ -2296,11 +2320,22 @@ class FlashAttentionBackend(AttentionBackend):
                     softcap=layer.logit_cap,
                     return_softmax_lse=use_cascade_attn or return_lse,
                     num_splits=(
-                        self.decode_num_splits
-                        if not is_swa_layer
+                        _ppu_sm89_decode_num_splits(
+                            self._is_ppu_sm89_fa,
+                            forward_batch.batch_size,
+                            layer.tp_k_head_num,
+                        )
+                        if self.decode_num_splits == 0
+                        and not is_swa_layer
                         and not use_cascade_attn
                         and not pa_swa_active
-                        else self.num_splits
+                        else (
+                            self.decode_num_splits
+                            if not is_swa_layer
+                            and not use_cascade_attn
+                            and not pa_swa_active
+                            else self.num_splits
+                        )
                     ),
                     out=_fa_out,
                     ver=self.fa_impl_ver,
