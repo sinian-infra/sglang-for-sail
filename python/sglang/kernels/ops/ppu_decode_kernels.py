@@ -3461,6 +3461,310 @@ void causal_conv1d_prefill_chunk_cuda(
     }
 }
 
+// ============================================================================
+// Wave 22: Fused AIU Softmax MegaGate + fast_moe_align_256 (16 <= M <= 128)
+// Eliminates separate align_256 launch & reads router W once (-0.34..-0.41ms/40L)
+// ============================================================================
+template <int M_TILE, int BN, int BK, int WM, int WN, int WK, int STAGES, int S>
+__global__ __launch_bounds__((M_TILE/WM)*(BN/WN)*(BK/WK)*32, 1)
+void ppu_aiu_mega_gate_align_kernel(
+    const cutlass::bfloat16_t* __restrict__ X,
+    const cutlass::bfloat16_t* __restrict__ W,
+    float* __restrict__ scratch,
+    int* __restrict__ barriers,
+    float* __restrict__ out_w,
+    int* __restrict__ out_i,
+    int* __restrict__ eids_cs,
+    int* __restrict__ sids,
+    int* __restrict__ aligned_blks,
+    int* __restrict__ inv_perm,
+    int num_tokens
+) {
+    using K_t = deep_gemm::BF16GemmCuteFreeKernel<
+        M_TILE, BN, BK, WM, WN, WK, STAGES,
+        true, false, true, true,
+        std::integral_constant<deep_gemm::GemmType, deep_gemm::GemmType::Normal>,
+        float, 1, true>;
+    using Mainloop = typename K_t::Mainloop;
+    using WarpKReduce = typename K_t::WarpKReduce;
+    using EpF32 = deep_gemm::epilogue::Epilogue<float, deep_gemm::mma::Bf16MmaAtom::CLayout, WM, WN, true, true>;
+
+    extern __shared__ __align__(128) char smem[];
+    constexpr int NUM_N = 256 / BN;
+    constexpr int PRODUCERS = NUM_N * S;
+    constexpr int K_CHUNK = 2048 / S;
+
+    const int group_id = blockIdx.x / PRODUCERS;
+    const int producer = blockIdx.x % PRODUCERS;
+    const int n_block = producer % NUM_N;
+    const int split = producer / NUM_N;
+    const int num_groups = gridDim.x / PRODUCERS;
+
+    const int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
+    const int lane = threadIdx.x % 32;
+    const int warp_mn = warp_id % K_t::kWarpsMN;
+    const int warp_k = warp_id / K_t::kWarpsMN;
+    const int warp_row = warp_mn / K_t::kWarpsN;
+    const int warp_col = warp_mn % K_t::kWarpsN;
+
+    const int token_base = group_id * M_TILE;
+    const int n_offset = n_block * BN;
+    const int k_offset = split * K_CHUNK;
+    float* grp_scratch = scratch + (int64_t)group_id * S * M_TILE * 256;
+
+    typename Mainloop::Params ml_params{X + k_offset, W + k_offset, num_tokens, 256, K_CHUNK, 2048, 2048};
+    float accum[K_t::kMmasPerWarpM][K_t::kMmasPerWarpN][K_t::kAccumPerThread] = {};
+    Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k, token_base, n_offset, accum);
+    WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
+
+    if (warp_k == 0) {
+        float* dst = grp_scratch + (int64_t)split * M_TILE * 256;
+        EpF32::store(0, n_offset, warp_row, warp_col, lane, dst, 256,
+                     min(M_TILE, num_tokens - token_base), 256, accum);
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        static_assert((PRODUCERS & (PRODUCERS - 1)) == 0, "PRODUCERS must be power of 2");
+        uint32_t* ctr = reinterpret_cast<uint32_t*>(barriers + group_id);
+        asm volatile("ppu.fence.acq_rel.gpu;" ::: "memory");
+        uint32_t old = atomicAdd(ctr, 1u);
+        uint32_t target = (old & ~static_cast<uint32_t>(PRODUCERS - 1)) + static_cast<uint32_t>(PRODUCERS);
+        uint32_t state;
+        do {
+            asm volatile("ppu.ld.global.acquire.gpu.b32 %0, [%1];"
+                         : "=r"(state) : "l"(ctr) : "memory");
+        } while (static_cast<int32_t>(state - target) < 0);
+    }
+    __syncthreads();
+
+    ppu_softmax_topk_impl<256, S, 8, K_t::kThreads, M_TILE, M_TILE>(
+        grp_scratch, token_base, out_w, out_i, num_tokens, token_base, producer, PRODUCERS);
+
+    // Wait for all CTAs in grid (total_ctas is always power of 2: 16 or 32) -> last CTA runs align_256!
+    __syncthreads();
+    __shared__ int is_last;
+    if (threadIdx.x == 0) {
+        int bar_slot = (num_groups == 1) ? 30 : 31;
+        uint32_t* ctr_all = reinterpret_cast<uint32_t*>(barriers + bar_slot);
+        asm volatile("ppu.fence.acq_rel.gpu;" ::: "memory");
+        uint32_t old = atomicAdd(ctr_all, 1u);
+        uint32_t total_ctas = (uint32_t)(num_groups * PRODUCERS);
+        is_last = (((old + 1u) & (total_ctas - 1u)) == 0u) ? 1 : 0;
+        if (is_last) {
+            asm volatile("ppu.fence.acq_rel.gpu;" ::: "memory");
+        }
+    }
+    __syncthreads();
+    if (!is_last) return;
+
+    const int tid = threadIdx.x;
+    int* s_cnt = reinterpret_cast<int*>(smem);
+    int* s_off = s_cnt + 256;
+    int* s_tok_cs = s_off + 256;
+    int* s_blk_cs = s_tok_cs + 256;
+
+    const int total = num_tokens * 8;
+    for (int i = tid; i < 256; i += K_t::kThreads) {
+        s_cnt[i] = 0;
+        s_off[i] = 0;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < total; i += K_t::kThreads) {
+        int eid = out_i[i];
+        if ((unsigned)eid < 256U) atomicAdd(&s_cnt[eid], 1);
+    }
+    __syncthreads();
+
+    if (warp_id == 0) {
+        int base_tok = 0, base_blk = 0;
+        #pragma unroll
+        for (int chunk = 0; chunk < 8; ++chunk) {
+            int e = chunk * 32 + lane;
+            int c = s_cnt[e];
+            int nb = (c + 15) >> 4;
+            int tc = c, bc = nb;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int tu = __shfl_up_sync(0xffffffff, tc, off);
+                int bu = __shfl_up_sync(0xffffffff, bc, off);
+                if (lane >= off) { tc += tu; bc += bu; }
+            }
+            int tok_cs = base_tok + tc - c;
+            int blk_cs = base_blk + bc - nb;
+            s_tok_cs[e] = tok_cs;
+            s_blk_cs[e] = blk_cs;
+            if (e == 255) aligned_blks[0] = blk_cs + nb;
+            base_tok += __shfl_sync(0xffffffff, tc, 31);
+            base_blk += __shfl_sync(0xffffffff, bc, 31);
+        }
+    }
+    __syncthreads();
+
+    for (int e = tid; e < 256; e += K_t::kThreads) {
+        int c = s_cnt[e];
+        if (c > 0) {
+            int nb = (c + 15) >> 4;
+            int blk_cs = s_blk_cs[e];
+            int tok_cs = s_tok_cs[e];
+            uint4* ecs4 = reinterpret_cast<uint4*>(eids_cs);
+            uint4 info = make_uint4((unsigned)e, (unsigned)c, (unsigned)blk_cs, (unsigned)tok_cs);
+            for (int b = 0; b < nb; ++b) {
+                int gblk = blk_cs + b;
+                ecs4[gblk] = info;
+                int rem = c - b * 16;
+                int valid = (rem > 16) ? 16 : rem;
+                for (int j = valid; j < 16; ++j) sids[gblk * 16 + j] = num_tokens;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < total; i += K_t::kThreads) {
+        int eid = out_i[i];
+        if ((unsigned)eid < 256U) {
+            int pos = atomicAdd(&s_off[eid], 1);
+            inv_perm[i] = s_tok_cs[eid] + pos;
+            int gblk = s_blk_cs[eid] + (pos >> 4);
+            sids[gblk * 16 + (pos & 15)] = i >> 3;
+        } else {
+            inv_perm[i] = -1;
+        }
+    }
+}
+
+template <int M_TILE, int BN, int BK, int WM, int WN, int WK, int STAGES, int S>
+static void launch_aiu_mga(
+    const torch::Tensor& X, const torch::Tensor& W,
+    torch::Tensor& sc, torch::Tensor& bar,
+    torch::Tensor& ow, torch::Tensor& oi,
+    torch::Tensor& ecs, torch::Tensor& sids,
+    torch::Tensor& ab, torch::Tensor& ip
+) {
+    using K_t = deep_gemm::BF16GemmCuteFreeKernel<
+        M_TILE, BN, BK, WM, WN, WK, STAGES, true, false, true, true,
+        std::integral_constant<deep_gemm::GemmType, deep_gemm::GemmType::Normal>,
+        float, 1, true>;
+    int M = (int)X.size(0);
+    constexpr int PRODUCERS = (256 / BN) * S;
+    int num_groups = (M + M_TILE - 1) / M_TILE;
+    int grid = num_groups * PRODUCERS;
+    int smem = (int)K_t::SharedStorageSize > 4200 ? (int)K_t::SharedStorageSize : 4200;
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(ppu_aiu_mega_gate_align_kernel<M_TILE,BN,BK,WM,WN,WK,STAGES,S>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        attr = true;
+    }
+    ppu_aiu_mega_gate_align_kernel<M_TILE,BN,BK,WM,WN,WK,STAGES,S><<<grid, K_t::kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const cutlass::bfloat16_t*>(X.data_ptr()),
+        reinterpret_cast<const cutlass::bfloat16_t*>(W.data_ptr()),
+        sc.data_ptr<float>(), bar.data_ptr<int>(),
+        ow.data_ptr<float>(), oi.data_ptr<int>(),
+        ecs.data_ptr<int>(), sids.data_ptr<int>(), ab.data_ptr<int>(), ip.data_ptr<int>(), M);
+}
+
+void aiu_mega_gate_align_cuda(
+    torch::Tensor X, torch::Tensor W, torch::Tensor sc, torch::Tensor bar,
+    torch::Tensor ow, torch::Tensor oi, torch::Tensor ecs, torch::Tensor sids,
+    torch::Tensor ab, torch::Tensor ip
+) {
+    int M = (int)X.size(0);
+    if (M <= 24) {
+        launch_aiu_mga<32, 32, 128, 16, 32, 64, 2, 4>(X, W, sc, bar, ow, oi, ecs, sids, ab, ip);
+    } else {
+        launch_aiu_mga<64, 64, 128, 32, 32, 64, 2, 4>(X, W, sc, bar, ow, oi, ecs, sids, ab, ip);
+    }
+}
+
+// ============================================================================
+// Wave 22: Fused SE13 (1024x2048) + SiLU_Mul -> [M, 512] CuteFree Kernel
+// ============================================================================
+template <int BM, int BN, int BK, int WM, int WN, int WK, int STAGES>
+__global__ __launch_bounds__((BM/WM)*(BN*2/WN)*(BK/WK)*32, 1)
+void ppu_se13_silu_cutefree_kernel(
+    const cutlass::bfloat16_t* __restrict__ X,
+    const cutlass::bfloat16_t* __restrict__ W,
+    cutlass::bfloat16_t* __restrict__ Y,
+    int M, int N_half, int K
+) {
+    using K_t = deep_gemm::BF16GemmCuteFreeKernel<
+        BM, BN * 2, BK, WM, WN, WK, STAGES,
+        true, false, true, true,
+        std::integral_constant<deep_gemm::GemmType, deep_gemm::GemmType::Normal>,
+        float, 1, true>;
+    using Mainloop = typename K_t::Mainloop;
+    using WarpKReduce = typename K_t::WarpKReduce;
+
+    extern __shared__ __align__(128) char smem[];
+    const int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
+    const int lane = threadIdx.x % 32;
+    const int warp_mn = warp_id % K_t::kWarpsMN;
+    const int warp_k = warp_id / K_t::kWarpsMN;
+    const int warp_row = warp_mn / K_t::kWarpsN;
+    const int warp_col = warp_mn % K_t::kWarpsN;
+
+    const int m_off = blockIdx.y * BM;
+    const int n_tile_off = blockIdx.x * (BN * 2);
+
+    typename Mainloop::Params ml_params{X, W, M, N_half * 2, K, K, K};
+    float accum[K_t::kMmasPerWarpM][K_t::kMmasPerWarpN][K_t::kAccumPerThread] = {};
+    Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k, m_off, n_tile_off, accum);
+    WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
+
+    if (warp_k == 0) {
+        constexpr int kMmasM = K_t::kMmasPerWarpM;
+        constexpr int kPairsN = K_t::kMmasPerWarpN / 2;
+        float res[kMmasM][kPairsN][8];
+        #pragma unroll
+        for (int m = 0; m < kMmasM; ++m) {
+            #pragma unroll
+            for (int p = 0; p < kPairsN; ++p) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    float g = accum[m][2 * p + 0][i];
+                    float u = accum[m][2 * p + 1][i];
+                    res[m][p][i] = (g / (1.0f + __expf(-g))) * u;
+                }
+            }
+        }
+        using EpBF16 = deep_gemm::epilogue::Epilogue<
+            cutlass::bfloat16_t, deep_gemm::mma::Tc02Mma16x16x16CLayout, WM, WN / 2, true, true>;
+        EpBF16::store(m_off, blockIdx.x * BN, warp_row, warp_col, lane,
+                      Y, N_half, M, N_half, res);
+    }
+}
+
+template <int BM, int BN, int BK, int WM, int WN, int WK, int STAGES>
+static void launch_se13_silu(torch::Tensor X, torch::Tensor W_inter, torch::Tensor Y) {
+    using K_t = deep_gemm::BF16GemmCuteFreeKernel<
+        BM, BN * 2, BK, WM, WN, WK, STAGES, true, false, true, true,
+        std::integral_constant<deep_gemm::GemmType, deep_gemm::GemmType::Normal>,
+        float, 1, true>;
+    int M = (int)X.size(0), K = (int)X.size(1), N_half = (int)Y.size(1);
+    dim3 grid(N_half / BN, (M + BM - 1) / BM);
+    int smem = K_t::SharedStorageSize;
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(ppu_se13_silu_cutefree_kernel<BM,BN,BK,WM,WN,WK,STAGES>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        attr = true;
+    }
+    ppu_se13_silu_cutefree_kernel<BM,BN,BK,WM,WN,WK,STAGES><<<grid, K_t::kThreads, smem, at::cuda::getCurrentCUDAStream()>>>(
+        (const cutlass::bfloat16_t*)X.data_ptr(), (const cutlass::bfloat16_t*)W_inter.data_ptr(),
+        (cutlass::bfloat16_t*)Y.data_ptr(), M, N_half, K);
+}
+
+void se13_silu_cutefree_cuda(torch::Tensor X, torch::Tensor W_inter, torch::Tensor Y) {
+    int M = (int)X.size(0);
+    // BN=32 launches 16 CTAs so Mode B SE13(16) || MegaGate+align(16) = 32 <= 39 SMs (zero barrier spin-wait!)
+    if (M <= 64) {
+        launch_se13_silu<32, 32, 256, 16, 32, 64, 2>(X, W_inter, Y);
+    } else {
+        launch_se13_silu<64, 32, 256, 32, 32, 64, 2>(X, W_inter, Y);
+    }
+}
+
 """
 
 _CPP_DECLS = """
@@ -3489,6 +3793,8 @@ void fused_gumbel_sample_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch
 void qkvzba_conv1d_vec8_s3_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
 void fast_argmax_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t);
 void causal_conv1d_prefill_chunk_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t, int64_t);
+void aiu_mega_gate_align_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
+void se13_silu_cutefree_cuda(torch::Tensor, torch::Tensor, torch::Tensor);
 """
 
 _MOD = None
@@ -3589,6 +3895,8 @@ def _get_mod():
                     "qkvzba_conv1d_vec8_s3_cuda",
                     "fast_argmax_cuda",
                     "causal_conv1d_prefill_chunk_cuda",
+                    "aiu_mega_gate_align_cuda",
+                    "se13_silu_cutefree_cuda",
             ],
             extra_include_paths=[dg_inc, os.path.join(dg_inc, "actlize_v1.0.0")],
             extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
@@ -3967,7 +4275,7 @@ def try_ppu_fast_moe_align_256(
         or topk_ids.ndim != 2
         or topk_ids.shape[1] != 8
         or topk_ids.shape[0] < 1
-        or topk_ids.shape[0] > 16
+        or topk_ids.shape[0] > 128
         or not topk_ids.is_contiguous()
     ):
         return None
@@ -4418,4 +4726,111 @@ def try_ppu_causal_conv1d_prefill_vec8(
     mod.causal_conv1d_prefill_chunk_cuda(
         x, w, conv_state, has_initial_state, cache_indices, query_start_loc, out, int(max_sl), 128
     )
+    return out
+
+
+# ===========================================================================
+# Wave 22: Fused MegaGate + align_256 & Fused SE13 + SiLU wrappers
+# ===========================================================================
+_PENDING_MOE_ALIGN = None
+_MGA_BUFFERS: dict = {}
+
+
+def set_pending_moe_align(topk_ids_ptr: int, aligned_tuple) -> None:
+    global _PENDING_MOE_ALIGN
+    _PENDING_MOE_ALIGN = (topk_ids_ptr, aligned_tuple)
+
+
+def consume_pending_moe_align(topk_ids: torch.Tensor):
+    global _PENDING_MOE_ALIGN
+    v = _PENDING_MOE_ALIGN
+    _PENDING_MOE_ALIGN = None
+    if v is not None and v[0] == topk_ids.data_ptr():
+        return v[1]
+    return None
+
+
+def try_ppu_aiu_mega_gate_align(
+    hidden_states: torch.Tensor, weight: torch.Tensor
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    mod = _get_mod()
+    if (
+        mod is None
+        or hidden_states.ndim != 2
+        or hidden_states.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or hidden_states.shape[1] != 2048
+        or tuple(weight.shape) != (256, 2048)
+        or not (hidden_states.is_contiguous() and weight.is_contiguous())
+    ):
+        return None
+    M = int(hidden_states.shape[0])
+    if M < 16 or M > 128:
+        return None
+    dev = hidden_states.device
+    bufs = _MGA_BUFFERS.get(dev)
+    if bufs is None:
+        # 2 groups x 4 splits x 64 M_TILE x 256 E = 131072 floats (512 KB)
+        sc = torch.empty((2 * 4 * 64 * 256,), dtype=torch.float32, device=dev)
+        bar = torch.zeros((32,), dtype=torch.int32, device=dev)
+        bufs = (sc, bar)
+        _MGA_BUFFERS[dev] = bufs
+    sc, bar = bufs
+    out_w = torch.empty((M, 8), dtype=torch.float32, device=dev)
+    out_i = torch.empty((M, 8), dtype=torch.int32, device=dev)
+    max_blks = min(M * 8, 256 + (M * 8) // 16)
+    eids_cs = torch.empty((max_blks, 4), dtype=torch.int32, device=dev)
+    sids = torch.empty((max_blks, 16), dtype=torch.int32, device=dev)
+    aligned_blks = torch.empty((1,), dtype=torch.int32, device=dev)
+    inv_perm = torch.empty((M * 8,), dtype=torch.int32, device=dev)
+    mod.aiu_mega_gate_align_cuda(
+        hidden_states, weight, sc, bar, out_w, out_i, eids_cs, sids, aligned_blks, inv_perm
+    )
+    set_pending_moe_align(out_i.data_ptr(), (eids_cs, sids, aligned_blks, inv_perm))
+    return out_w, out_i
+
+
+def prepack_se13_inter(weight: torch.Tensor) -> bool:
+    if not is_ppu_sm89():
+        return False
+    if (
+        weight is None
+        or weight.ndim != 2
+        or weight.dtype != torch.bfloat16
+        or tuple(weight.shape) != (1024, 2048)
+    ):
+        return False
+    if getattr(weight, "_ppu_se13_inter", None) is not None:
+        return True
+    w = weight.data.contiguous()
+    g = w[:512].view(32, 16, 2048)
+    u = w[512:].view(32, 16, 2048)
+    weight._ppu_se13_inter = torch.stack([g, u], dim=1).reshape(1024, 2048).contiguous()
+    return True
+
+
+def try_ppu_se13_silu(
+    x: torch.Tensor, weight: torch.Tensor
+) -> Optional[torch.Tensor]:
+    mod = _get_mod()
+    if (
+        mod is None
+        or x.ndim != 2
+        or x.dtype != torch.bfloat16
+        or x.shape[1] != 2048
+        or not x.is_contiguous()
+    ):
+        return None
+    M = int(x.shape[0])
+    if M < 1 or M > 128:
+        return None
+    w_inter = getattr(weight, "_ppu_se13_inter", None)
+    if w_inter is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        if not prepack_se13_inter(weight):
+            return None
+        w_inter = weight._ppu_se13_inter
+    out = torch.empty((M, 512), dtype=torch.bfloat16, device=x.device)
+    mod.se13_silu_cutefree_cuda(x, w_inter, out)
     return out

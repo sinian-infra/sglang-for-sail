@@ -1251,7 +1251,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                     and not kwargs.get("_disable_post_moe_norm", False)
                     and isinstance(hidden_states, torch.Tensor)
                     and hidden_states.ndim == 2
-                    and 1 <= hidden_states.shape[0] <= 128
+                    and 1 <= hidden_states.shape[0] <= 16384
                     and hidden_states.shape[1] == 2048
                     and hidden_states.dtype == torch.bfloat16
                 ):
@@ -1809,7 +1809,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                     and not kwargs.get("_disable_post_moe_norm", False)
                     and isinstance(hidden_states, torch.Tensor)
                     and hidden_states.ndim == 2
-                    and 1 <= hidden_states.shape[0] <= 128
+                    and 1 <= hidden_states.shape[0] <= 16384
                     and hidden_states.shape[1] == 2048
                     and hidden_states.dtype == torch.bfloat16
                 ):

@@ -184,7 +184,7 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
             return False
         if 48 <= m <= 128 and n <= 256 and k <= 2048:
             return False
-        if k <= 512 and (25 <= m <= 56 or 65 <= m <= 128):
+        if k <= 512 and (25 <= m <= 128):
             return False
     return True
 
@@ -220,6 +220,24 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
             dtype=torch.bfloat16,
             device=x.device,
         )
+    if 1 <= m <= 64 and weight.shape[0] >= 100000 and x_shapes[-1] == 2048:
+        from sglang.kernels.ops.ppu_12bit_kernels import try_ppu_12bit_lm_head
+
+        _out_lm12 = torch.empty(
+            (m, weight.shape[0]), dtype=torch.bfloat16, device=x.device
+        )
+        if try_ppu_12bit_lm_head(x.view(m, x_shapes[-1]), weight, _out_lm12):
+            _PPU_BF16_DENSE_STATS["hit"] += 1
+            return _out_lm12.view(*x_shapes[:-1], weight.shape[0])
+    if 17 <= m <= 64 and weight.shape[0] in (12288, 12352) and x_shapes[-1] == 2048:
+        from sglang.kernels.ops.ppu_12bit_kernels import try_ppu_12bit_qkvzba
+
+        _out_qkv12 = torch.empty(
+            (m, weight.shape[0]), dtype=torch.bfloat16, device=x.device
+        )
+        if try_ppu_12bit_qkvzba(x.view(m, x_shapes[-1]), weight, _out_qkv12):
+            _PPU_BF16_DENSE_STATS["hit"] += 1
+            return _out_qkv12.view(*x_shapes[:-1], weight.shape[0])
     if 1 <= m <= 16 and weight.shape[0] >= 100000 and x_shapes[-1] == 2048:
         from sglang.kernels.ops.ppu_decode_kernels import try_ppu_lm_head_cutefree
 
@@ -760,6 +778,27 @@ class UnquantizedLinearMethod(LinearMethodBase):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
+        w = getattr(layer, "weight", None)
+        if (
+            w is not None
+            and w.is_cuda
+            and w.dtype == torch.bfloat16
+            and tuple(w.shape) == (1024, 2048)
+            and getattr(layer, "bias", None) is None
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import prepack_se13_inter
+
+            prepack_se13_inter(w)
+        if (
+            w is not None
+            and w.is_cuda
+            and w.dtype == torch.bfloat16
+            and tuple(w.shape) in ((12288, 2048), (12352, 2048))
+            and getattr(layer, "bias", None) is None
+        ):
+            from sglang.kernels.ops.ppu_12bit_kernels import prepack_qkv_12bit
+
+            prepack_qkv_12bit(w)
 
     def apply(
         self,
@@ -1116,6 +1155,11 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
 
         self._maybe_interleave_w13_for_fused_swiglu(layer)
+        if not self.with_bias and layer.moe_runner_config.activation == "silu":
+            from sglang.kernels.ops.ppu_12bit_kernels import pack_moe_weights_inplace
+
+            if pack_moe_weights_inplace(layer):
+                torch.cuda.empty_cache()
         return
 
     def _maybe_interleave_w13_for_fused_swiglu(self, layer: torch.nn.Module) -> None:

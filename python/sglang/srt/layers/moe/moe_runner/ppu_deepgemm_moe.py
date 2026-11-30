@@ -1125,8 +1125,132 @@ def deep_moe_impl_fused(
     if out_hidden_states is None:
         out_hidden_states = hidden_states
 
+    _is_12bit_moe = (
+        getattr(w1, "_ppu_12bit", None) is not None
+        and getattr(w2, "_ppu_12bit", None) is not None
+    )
     if (
-        not (use_fp8 or use_int8 or use_mxfp4 or use_w4a16 or use_mxfp4_w4a8)
+        _is_12bit_moe
+        and not (use_fp8 or use_int8 or use_mxfp4 or use_w4a16 or use_mxfp4_w4a8)
+        and activation == "silu"
+        and swiglu_limit is None
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and b1 is None
+        and b2 is None
+        and 1 <= num_tokens <= 128
+    ):
+        from sglang.kernels.ops.ppu_12bit_kernels import try_ppu_12bit_moe_decode
+
+        _res12 = try_ppu_12bit_moe_decode(hidden_states, w1, w2, topk_ids)
+        if _res12 is not None:
+            _ep_in, inv_perm = _res12
+            _did_fused_ep = False
+            global _PPU_SM89_NUM_SMS
+            if _PPU_SM89_NUM_SMS is None:
+                try:
+                    _props = torch.cuda.get_device_properties(hidden_states.device)
+                    _sm = _props.major * 10 + _props.minor
+                    _PPU_SM89_NUM_SMS = _props.multi_processor_count if _sm >= 89 else 0
+                except Exception:
+                    _PPU_SM89_NUM_SMS = 0
+            if _PPU_SM89_NUM_SMS == 39:
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    consume_pending_shared_gate,
+                    try_ppu_fused_ep_gather_shared_gate_add,
+                )
+
+                _pending_sg = consume_pending_shared_gate()
+                if _pending_sg is not None:
+                    _alt_s, _sg_hid, _sg_w, _sg_sh_o, _sg_flag = _pending_sg
+                    torch.cuda.current_stream().wait_stream(_alt_s)
+                    if try_ppu_fused_ep_gather_shared_gate_add(
+                        _ep_in,
+                        topk_ids,
+                        topk_weights,
+                        inv_perm,
+                        _sg_hid,
+                        _sg_w,
+                        _sg_sh_o,
+                        out_hidden_states,
+                        float(routed_scaling_factor or 1.0),
+                    ):
+                        _sg_flag[0] = True
+                        _did_fused_ep = True
+            if not _did_fused_ep:
+                ep_gather(
+                    input_tensor=_ep_in,
+                    recv_topk_ids=topk_ids,
+                    recv_topk_weight=topk_weights,
+                    input_index=inv_perm,
+                    output_tensor=out_hidden_states,
+                    routed_scaling_factor=routed_scaling_factor,
+                )
+            return out_hidden_states
+
+    if (
+        _is_12bit_moe
+        and not (use_fp8 or use_int8 or use_mxfp4 or use_w4a16 or use_mxfp4_w4a8)
+        and activation == "silu"
+        and swiglu_limit is None
+        and gemm1_alpha is None
+        and gemm1_limit is None
+        and b1 is None
+        and b2 is None
+        and 129 <= num_tokens <= 2560
+    ):
+        from sglang.kernels.ops.ppu_12bit_kernels import try_ppu_12bit_moe_prefill
+
+        _res12p = try_ppu_12bit_moe_prefill(hidden_states, w1, w2, topk_ids)
+        if _res12p is not None:
+            _ep_in, inv_perm = _res12p
+            if _PPU_SM89_NUM_SMS is None:
+                _PPU_SM89_NUM_SMS = int(
+                    torch.cuda.get_device_properties(hidden_states.device).multi_processor_count
+                )
+            _did_fused_ep_p = False
+            if _PPU_SM89_NUM_SMS == 39:
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    consume_pending_shared_gate,
+                    try_ppu_fused_ep_gather_shared_gate_add,
+                )
+
+                _pending_sg = consume_pending_shared_gate()
+                if _pending_sg is not None:
+                    _alt_s, _sg_hid, _sg_w, _sg_sh_o, _sg_flag = _pending_sg
+                    torch.cuda.current_stream().wait_stream(_alt_s)
+                    if try_ppu_fused_ep_gather_shared_gate_add(
+                        _ep_in,
+                        topk_ids,
+                        topk_weights,
+                        inv_perm,
+                        _sg_hid,
+                        _sg_w,
+                        _sg_sh_o,
+                        out_hidden_states,
+                        float(routed_scaling_factor or 1.0),
+                    ):
+                        _sg_flag[0] = True
+                        _did_fused_ep_p = True
+            if not _did_fused_ep_p:
+                ep_gather(
+                    input_tensor=_ep_in,
+                    recv_topk_ids=topk_ids,
+                    recv_topk_weight=topk_weights,
+                    input_index=inv_perm,
+                    output_tensor=out_hidden_states,
+                    routed_scaling_factor=routed_scaling_factor,
+                )
+            return out_hidden_states
+
+    if _is_12bit_moe:
+        from sglang.kernels.ops.ppu_12bit_kernels import unpack_moe_w1_for_prefill
+
+        w1 = unpack_moe_w1_for_prefill(w1)
+
+    if (
+        not _is_12bit_moe
+        and not (use_fp8 or use_int8 or use_mxfp4 or use_w4a16 or use_mxfp4_w4a8)
         and activation == "silu"
         and swiglu_limit is None
         and b1 is None
@@ -1512,6 +1636,11 @@ def deep_moe_impl_fused(
         if not (use_int8 or use_fp8 or use_mxfp4 or use_w4a16 or use_mxfp4_w4a8)
         else num_tokens_padded
     )
+    if _is_12bit_moe:
+        from sglang.kernels.ops.ppu_12bit_kernels import unpack_moe_w2_for_prefill
+
+        w2 = unpack_moe_w2_for_prefill(w2)
+
     out3 = torch.empty(
         (_g2_out_rows, K), device=hidden_states.device, dtype=torch.bfloat16
     )

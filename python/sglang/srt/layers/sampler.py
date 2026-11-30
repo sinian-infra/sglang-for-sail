@@ -141,6 +141,8 @@ class Sampler(nn.Module):
     ) -> torch.Tensor:
         """Apply custom logit processors and sanitize non-finite logits."""
         if sampling_info.has_custom_logit_processor:
+            if logits.dtype != torch.float32:
+                logits = logits.float()
             apply_custom_logit_processor(logits, sampling_info)
         sanitize_nan_logits(logits, "sampler: next_token_logits")
         return logits
@@ -226,6 +228,8 @@ class Sampler(nn.Module):
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
             if return_logprob:
+                if logits.dtype != torch.float32:
+                    logits = logits.float()
                 original_logprobs = logprobs = torch.nn.functional.log_softmax(
                     logits, dim=-1
                 )
@@ -242,6 +246,8 @@ class Sampler(nn.Module):
                 and SGLANG_RETURN_ORIGINAL_LOGPROB
                 and target_logprobs is None
             ):
+                if logits.dtype != torch.float32:
+                    logits = logits.float()
                 original_logprobs = torch.log_softmax(logits, dim=-1)
 
             # In RL on-policy mode, we use log_softmax to compute logprobs to match the trainer.
@@ -295,6 +301,8 @@ class Sampler(nn.Module):
                 if _ppu_tok is not None:
                     batch_next_token_ids = _ppu_tok
                 else:
+                    if logits.dtype != torch.float32:
+                        logits = logits.float()
                     logits.div_(sampling_info.temperatures)
                     logits[:] = sampler_softmax(logits)
                     probs = logits
@@ -309,6 +317,8 @@ class Sampler(nn.Module):
                     del probs
             else:
                 # Standard path: do softmax and sample from probs.
+                if logits.dtype != torch.float32:
+                    logits = logits.float()
                 logits.div_(sampling_info.temperatures)
 
                 # Deterministic inference must derive the returned logprobs

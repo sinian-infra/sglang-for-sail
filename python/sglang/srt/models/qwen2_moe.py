@@ -242,6 +242,21 @@ class Qwen2MoeMLP(nn.Module):
         self,
         x,
     ):
+        if (
+            not self._enable_silu_fp4_quant_fusion
+            and x.ndim == 2
+            and 1 <= x.shape[0] <= 128
+            and x.shape[1] == 2048
+            and x.dtype == torch.bfloat16
+            and getattr(self.gate_up_proj, "bias", None) is None
+            and tuple(self.gate_up_proj.weight.shape) == (1024, 2048)
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import try_ppu_se13_silu
+
+            _se_mid = try_ppu_se13_silu(x, self.gate_up_proj.weight)
+            if _se_mid is not None:
+                x, _ = self.down_proj(_se_mid)
+                return x
         gate_up, _ = self.gate_up_proj(x)
         if self._enable_silu_fp4_quant_fusion and not isinstance(gate_up, tuple):
             x, _ = self.down_proj(self._silu_fp4_quant_fused(gate_up))
@@ -750,12 +765,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             return None
         from sglang.kernels.ops.ppu_decode_kernels import (
             is_ppu_sm89,
+            try_ppu_aiu_mega_gate_align,
             try_ppu_aiu_softmax_mega_gate,
         )
 
         if not is_ppu_sm89():
             return None
-        res = try_ppu_aiu_softmax_mega_gate(hidden_states, self.gate.weight)
+        res = None
+        if (
+            16 <= hidden_states.shape[0] <= 128
+            and getattr(getattr(self.experts, "w13_weight", None), "_ppu_12bit", None) is not None
+        ):
+            res = try_ppu_aiu_mega_gate_align(hidden_states, self.gate.weight)
+        if res is None:
+            res = try_ppu_aiu_softmax_mega_gate(hidden_states, self.gate.weight)
         if res is None:
             return None
         from sglang.srt.layers.moe.topk import StandardTopKOutput
@@ -820,7 +843,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             if is_ppu_sm89():
                 # M=1: single-stream MegaGate + fused 9-expert MoE+SharedExpert+SharedGate
                 # (M>=2 shares popular experts across tokens, so grouped DeepGEMM+FusedG2 wins!)
-                if _m <= 2:
+                if _m <= 2 and getattr(getattr(self.experts, "w13_weight", None), "_ppu_12bit", None) is None:
                     topk_output = self._try_ppu_mega_gate(hidden_states)
                     if topk_output is None:
                         router_logits, _ = self.gate(hidden_states)
@@ -830,6 +853,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         and TopKOutputChecker.format_is_standard(topk_output)
                         and hasattr(self.experts, "w13_weight")
                         and hasattr(self.experts, "w2_weight")
+                        and getattr(self.experts.w13_weight, "_ppu_12bit", None) is None
                         and getattr(self.experts, "w13_weight_scale", None) is None
                         and getattr(self.experts, "w13_weight_bias", None) is None
                         and getattr(self.shared_expert.gate_up_proj, "bias", None) is None
@@ -863,14 +887,20 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     and hidden_states.dtype == torch.bfloat16
                     and self.shared_expert_gate is not None
                 )
-                # Wave 18 live-verified: Mode A wins 3<=M<=8 (C=4/8) & 41<=M<=128 (C=48/64/128); Mode B wins 9<=M<=40 (C=16/32)
-                if 9 <= _m <= 40:
+                # Wave 23: Enqueue MegaGate+align (16 CTAs) FIRST on alt_stream, then SE13(16 CTAs)+SE2 on main_stream
+                # -> 16+16 = 32 <= 39 SMs: ZERO cross-CTA spin-wait stall (-0.22..-0.40ms)!
+                if 9 <= _m <= 128:
                     self.alt_stream.wait_stream(current_stream)
                     _se_in = (
                         hidden_states
                         if (_safe_no_clone or not _needs_clone)
                         else hidden_states.clone()
                     )
+                    with torch.cuda.stream(self.alt_stream):
+                        topk_output = self._try_ppu_mega_gate(hidden_states)
+                        if topk_output is None:
+                            router_logits, _ = self.gate(hidden_states)
+                            topk_output = self.topk(hidden_states, router_logits)
                     shared_output = self._forward_shared_experts(
                         _se_in, apply_gate=False
                     )
@@ -887,10 +917,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                         )
                     try:
                         with torch.cuda.stream(self.alt_stream):
-                            topk_output = self._try_ppu_mega_gate(hidden_states)
-                            if topk_output is None:
-                                router_logits, _ = self.gate(hidden_states)
-                                topk_output = self.topk(hidden_states, router_logits)
                             router_output = self.experts(hidden_states, topk_output)
                     finally:
                         consume_pending_shared_gate()
@@ -1072,9 +1098,48 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 shared_output = self._gate_shared_output_out_of_place(
                     hidden_states, shared_output
                 )
-            final_hidden_states = self._forward_router_experts(
-                hidden_states, defer_finalize=defer_finalize
-            )
+            _eager_ppu_consumed = [False]
+            if (
+                not defer_finalize
+                and use_fused_gate
+                and shared_output is not None
+                and self.shared_expert_gate is not None
+                and 129 <= hidden_states.shape[0] <= 16384
+                and hidden_states.shape[1] == 2048
+                and hidden_states.dtype == torch.bfloat16
+            ):
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    consume_pending_shared_gate,
+                    is_ppu_sm89,
+                    set_pending_shared_gate,
+                )
+
+                if is_ppu_sm89():
+                    set_pending_shared_gate(
+                        (
+                            torch.cuda.current_stream(),
+                            hidden_states,
+                            self.shared_expert_gate.weight,
+                            shared_output,
+                            _eager_ppu_consumed,
+                        )
+                    )
+                    try:
+                        final_hidden_states = self._forward_router_experts(
+                            hidden_states, defer_finalize=defer_finalize
+                        )
+                    finally:
+                        consume_pending_shared_gate()
+                    if _eager_ppu_consumed[0]:
+                        shared_output = None
+                else:
+                    final_hidden_states = self._forward_router_experts(
+                        hidden_states, defer_finalize=defer_finalize
+                    )
+            else:
+                final_hidden_states = self._forward_router_experts(
+                    hidden_states, defer_finalize=defer_finalize
+                )
 
         if defer_finalize:
             if shared_output is None:
