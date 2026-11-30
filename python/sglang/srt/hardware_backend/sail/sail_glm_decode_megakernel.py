@@ -1,25 +1,16 @@
-"""Sail/PPU GLM-5.3 small-batch decode MegaKernels.
+"""Sail/PPU GLM-5.3 decode fused dual Q/K RMSNorm + FP8 quantization kernel.
 
-Provides two fused, zero-external-dependency decode kernels for Sail/PPU:
-1. ``sail_dual_rmsnorm_fp8_quant``: Single-launch Triton kernel replacing
-   separate ``q_a_layernorm``, ``kv_a_layernorm``, and ``q_b_proj`` per-token
-   FP8 quantization across all 45 attention layers, while retaining BF16 Q for
-   the DSA indexer.
-2. ``SailGlmRouterQuantRunner``: Fused CUDA MegaKernel (compiled via the
-   content-addressed cross-rank JIT cache in ``sail_jit_source_cache``) that
-   fuses MoE router GEMV, sigmoid + correction bias, shared-expert FP8 input
-   quantization, and warp-parallel Top-8 expert ranking + renormalization.
+Provides ``sail_dual_rmsnorm_fp8_quant``: a single-launch Triton kernel
+replacing separate ``q_a_layernorm``, ``kv_a_layernorm``, and ``q_b_proj``
+per-token FP8 quantization during medium-batch decode (``16 <= B <= 64``),
+while retaining BF16 ``q_lora`` for the DSA indexer.
 """
 
-from functools import lru_cache
-from pathlib import Path
-from typing import Optional, Tuple
+from typing import Tuple
 
 import torch
 import triton
 import triton.language as tl
-
-from sglang.srt.hardware_backend.sail.sail_jit_source_cache import load_generated_jit
 
 
 @triton.jit
@@ -157,106 +148,3 @@ def sail_dual_rmsnorm_fp8_quant(
         num_warps=num_warps,
     )
     return oq, ok, fq, sq
-
-
-@lru_cache(maxsize=2)
-def load_sail_glm_router_quant_module():
-    """Compile and cache ``sail_glm_router_quant.cuh`` via atomic cross-rank source cache."""
-    import sglang.kernels.jit as jit_pkg
-    from sglang.kernels.jit.utils import load_jit
-
-    src_path = (
-        Path(jit_pkg.__file__).resolve().parent
-        / "csrc"
-        / "moe"
-        / "sail_glm_router_quant.cuh"
-    )
-    source = src_path.read_text(encoding="utf-8")
-    return load_generated_jit(
-        load_jit,
-        "sail_glm_router_quant.cuh",
-        source,
-        "sail_glm_router_quant",
-        cuda_wrappers=[
-            ("producer", "sglang::sail_glm_router::SailGlmRouterQuant::producer"),
-            ("rank", "sglang::sail_glm_router::SailGlmRouterQuant::rank"),
-        ],
-    )
-
-
-class SailGlmRouterQuantRunner:
-    """Graph-safe fused Router GEMV + Sigmoid/Bias + TopK8 + Shared-Expert FP8 Quant."""
-
-    def __init__(
-        self,
-        weight: torch.Tensor,
-        bias: torch.Tensor,
-        max_rows: int = 16,
-        routed_scaling_factor: float = 2.5,
-        physical_table: Optional[torch.Tensor] = None,
-    ):
-        assert weight.is_cuda and weight.is_contiguous()
-        assert weight.shape == (288, 4096) and weight.dtype == torch.bfloat16
-        assert bias.device == weight.device and bias.is_contiguous()
-        assert bias.shape == (288,) and bias.dtype == torch.float32
-        assert 1 <= max_rows <= 16
-
-        self.weight = weight
-        self.bias = bias
-        self.max_rows = max_rows
-        self.routed_scaling_factor = float(routed_scaling_factor)
-        device = weight.device
-        self.physical_table = (
-            physical_table.to(device=device, dtype=torch.int32).contiguous()
-            if physical_table is not None
-            else torch.empty((0,), device=device, dtype=torch.int32)
-        )
-        self.q = torch.empty((max_rows, 4096), device=device, dtype=torch.float8_e4m3fn)
-        self.scale = torch.empty((max_rows, 1), device=device, dtype=torch.float32)
-        self.scores = torch.empty((max_rows, 288), device=device, dtype=torch.float32)
-        self.active = torch.empty((max_rows, 288), device=device, dtype=torch.float32)
-        self.ranked = torch.empty((max_rows, 288), device=device, dtype=torch.float32)
-        self.weights = torch.empty((max_rows, 8), device=device, dtype=torch.float32)
-        self.ids = torch.empty((max_rows, 8), device=device, dtype=torch.int64)
-        self.completion = torch.zeros((max_rows,), device=device, dtype=torch.int32)
-        self._valid_count_buf = torch.empty((1,), device=device, dtype=torch.int32)
-        self._mod = load_sail_glm_router_quant_module()
-
-    def run(
-        self,
-        x: torch.Tensor,
-        valid_count: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Run fused router + FP8 quant for ``x`` of shape ``(B, 4096)`` (1 <= B <= max_rows).
-
-        Returns:
-            ``(topk_weights, topk_ids, x_fp8, x_scale)``
-        """
-        rows = x.shape[0]
-        assert 1 <= rows <= self.max_rows and x.shape[1] == 4096
-        assert x.dtype == torch.bfloat16 and x.is_contiguous()
-        if valid_count is None:
-            self._valid_count_buf.fill_(rows)
-            valid_count = self._valid_count_buf
-
-        q = self.q[:rows]
-        scale = self.scale[:rows]
-        scores = self.scores[:rows]
-        active = self.active[:rows]
-        ranked = self.ranked[:rows]
-        weights = self.weights[:rows]
-        ids = self.ids[:rows]
-        completion = self.completion[:rows]
-
-        self._mod.producer(x, self.weight, q, scale, self.bias, scores, active, ranked)
-        self._mod.rank(
-            active,
-            ranked,
-            valid_count,
-            weights,
-            ids,
-            completion,
-            self.physical_table,
-            self.routed_scaling_factor,
-        )
-        return weights, ids, q, scale
