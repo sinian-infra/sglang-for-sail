@@ -131,7 +131,9 @@ def _ppu_bf16_dense_enabled() -> bool:
     if envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
         sw = envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
     else:
-        sw = _PPU_BF16_DENSE_DEVICE_SM >= 89
+        from sglang.kernels.ops.ppu_decode_kernels import is_ppu_sm89
+
+        sw = is_ppu_sm89()
     return (
         sw
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
@@ -169,6 +171,10 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
     # On SM89+ auto mode (when user did not force SGLANG_SAIL_DEEPGEMM_DENSE_BF16=1),
     # keep shape pockets where acblas outperforms DeepGEMM on ZW-M890P.
     if _PPU_BF16_DENSE_DEVICE_SM >= 89 and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+        # Restrict auto-mode to verified SM89 BF16 dense shape families so untested
+        # model shapes (e.g. K=5120 dense models) stay on upstream acblas with zero JIT warmup tax.
+        if k not in (512, 2048, 4096):
+            return False
         m = x.numel() // x.shape[-1]
         if m > 128:
             if m >= 1024 and (
@@ -779,26 +785,27 @@ class UnquantizedLinearMethod(LinearMethodBase):
         if _is_cpu and _is_cpu_amx_available:
             _amx_process_weight_after_loading(layer, ["weight"])
         w = getattr(layer, "weight", None)
-        if (
-            w is not None
-            and w.is_cuda
-            and w.dtype == torch.bfloat16
-            and tuple(w.shape) == (1024, 2048)
-            and getattr(layer, "bias", None) is None
-        ):
-            from sglang.kernels.ops.ppu_decode_kernels import prepack_se13_inter
+        if _is_ppu and not is_batch_invariant_mode_enabled():
+            if (
+                w is not None
+                and w.is_cuda
+                and w.dtype == torch.bfloat16
+                and tuple(w.shape) == (1024, 2048)
+                and getattr(layer, "bias", None) is None
+            ):
+                from sglang.kernels.ops.ppu_decode_kernels import prepack_se13_inter
 
-            prepack_se13_inter(w)
-        if (
-            w is not None
-            and w.is_cuda
-            and w.dtype == torch.bfloat16
-            and tuple(w.shape) in ((12288, 2048), (12352, 2048))
-            and getattr(layer, "bias", None) is None
-        ):
-            from sglang.kernels.ops.ppu_12bit_kernels import prepack_qkv_12bit
+                prepack_se13_inter(w)
+            if (
+                w is not None
+                and w.is_cuda
+                and w.dtype == torch.bfloat16
+                and tuple(w.shape) in ((12288, 2048), (12352, 2048))
+                and getattr(layer, "bias", None) is None
+            ):
+                from sglang.kernels.ops.ppu_12bit_kernels import prepack_qkv_12bit
 
-            prepack_qkv_12bit(w)
+                prepack_qkv_12bit(w)
 
     def apply(
         self,
@@ -1155,7 +1162,15 @@ class UnquantizedFusedMoEMethod(FusedMoEMethodBase, BaseFusedOp):
             layer.w2_kernel.process_weights_after_loading(layer, "w2")
 
         self._maybe_interleave_w13_for_fused_swiglu(layer)
-        if not self.with_bias and layer.moe_runner_config.activation == "silu":
+        if (
+            _is_ppu
+            and not self.with_bias
+            and not is_batch_invariant_mode_enabled()
+            and layer.moe_runner_config.activation == "silu"
+            and not getattr(layer.moe_runner_config, "is_lora_fused", False)
+            and getattr(layer, "tp_size", 1) == 1
+            and getattr(layer, "ep_size", 1) == 1
+        ):
             from sglang.kernels.ops.ppu_12bit_kernels import pack_moe_weights_inplace
 
             if pack_moe_weights_inplace(layer):

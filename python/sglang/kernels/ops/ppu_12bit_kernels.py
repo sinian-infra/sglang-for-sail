@@ -3,7 +3,9 @@
 Implements ZipServ-style direct-to-register lossless-precision BF16 weight
 decompression fused into PPU tc02 m16n16k16 TensorCore MMA:
   - Per-16-row-tile 8-entry exp7 LUT ([e_max-7..e_max], or [0x00, e_max-6..e_max]
-    when >1% of tile weights lie below e_max-7 such as Layer 0's exp7=1 cluster).
+    whenever any weight lies below e_max-7 so exact zeros remain exact 0.0 and tiny
+    weights are never clamped upward), guarded by an automatic per-tensor GPU accuracy
+    check (rel_L2 <= 1e-4, max_drop <= 1e-3) with transparent BF16 fallback.
   - 12 bits/weight (25.0% HBM bandwidth & footprint reduction), decoded directly
     in registers via hardware __byte_perm (PRMT) with zero branches and zero
     SMEM weight staging.
@@ -12,19 +14,33 @@ decompression fused into PPU tc02 m16n16k16 TensorCore MMA:
   - Fast unpackers into a single reusable 1.07 GB scratch buffer for M > 128 prefill.
 """
 
+import fcntl
+import glob
+import hashlib
+import importlib.util
+import logging
 import os
 import threading
+import weakref
+
 import torch
 
+logger = logging.getLogger(__name__)
+
 _MOD = None
+_MOD_FAILED = False
 _MOD_LOCK = threading.Lock()
 _PREFILL_SCRATCH = None
-_KEPT_W1_BF16_COUNT = 0
-_MAX_KEEP_W1_BF16_LAYERS = int(os.environ.get("SGLANG_PPU_12BIT_KEEP_W1_LAYERS", "38"))
-_KEPT_W2_BF16_COUNT = 0
-_MAX_KEEP_W2_BF16_LAYERS = int(os.environ.get("SGLANG_PPU_12BIT_KEEP_W2_LAYERS", "22"))
 _LAZY_W1_CACHE = {}
 _LM_HEAD_PACKED_CACHE = {}
+_QKV_12BIT_CACHE = {}
+_KEPT_W1_BF16_COUNT = 0
+_KEPT_W2_BF16_COUNT = 0
+_MAX_KEEP_W1_ENV = os.environ.get("SGLANG_PPU_12BIT_KEEP_W1_LAYERS")
+_MAX_KEEP_W2_ENV = os.environ.get("SGLANG_PPU_12BIT_KEEP_W2_LAYERS")
+# Strict per-tensor accuracy gate (>30-100x tighter than BF16 machine epsilon ~4e-3)
+_MAX_REL_L2_ERR = 1e-4
+_MAX_ABS_DROP_ERR = 1e-3
 
 
 def is_ppu_12bit_enabled() -> bool:
@@ -75,7 +91,9 @@ __global__ void build_tile_luts_hdr_kernel(
         int lut[8];
         int low_cnt = 0, cut = max(0, e_max - 7);
         for (int i = 0; i < cut; ++i) low_cnt += hist[i];
-        if (low_cnt * 100 >= total) {
+        // Always reserve lut[0]=0 whenever any element falls below e_max-7 (including exact 0.0),
+        // so zero weights are reconstructed as exact 0.0 and tiny weights are never clamped upward.
+        if (low_cnt > 0) {
             lut[0] = 0;
             int lo_e = max(1, e_max - 6);
             for (int i = 0; i < 7; ++i) lut[1 + i] = lo_e + i;
@@ -1058,40 +1076,140 @@ void dense_qkv_12bit_aiu_cuda(
 """
 
 
+def _12bit_ext_name() -> str:
+    h = hashlib.sha256((_CUDA_SRC + _CPP_HDR + "v2_exact0").encode("utf-8")).hexdigest()[:12]
+    return f"ppu_12bit_kernels_{h}"
+
+
+def _find_deep_gemm_includes() -> list[str]:
+    import deep_gemm
+
+    dg_inc = os.path.join(os.path.dirname(deep_gemm.__file__), "include")
+    incs = [dg_inc]
+    for sub in sorted(glob.glob(os.path.join(dg_inc, "actlize*"))):
+        if os.path.isdir(sub):
+            incs.append(sub)
+    return incs
+
+
+def _try_load_prebuilt(mod_name: str):
+    search_dirs = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ppu_prebuilt"),
+        "/opt/sglang_ppu_aot",
+    ]
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        for so_path in sorted(glob.glob(os.path.join(d, f"{mod_name}*.so"))):
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, so_path)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception as exc:
+                logger.warning("Failed to load prebuilt %s: %s", so_path, exc)
+    return None
+
+
 def _get_mod():
-    global _MOD
+    global _MOD, _MOD_FAILED
     if _MOD is not None:
         return _MOD
+    if _MOD_FAILED or not is_ppu_12bit_enabled():
+        return None
     with _MOD_LOCK:
         if _MOD is not None:
             return _MOD
-        import deep_gemm
-        from torch.utils.cpp_extension import load_inline
+        if _MOD_FAILED:
+            return None
+        try:
+            mod_name = _12bit_ext_name()
+            prebuilt = _try_load_prebuilt(mod_name)
+            if prebuilt is not None:
+                _MOD = prebuilt
+                return _MOD
 
-        dg_inc = os.path.join(os.path.dirname(deep_gemm.__file__), "include")
-        _MOD = load_inline(
-            name="ppu_12bit_kernels_v1",
-            cpp_sources=_CPP_HDR,
-            cuda_sources=_CUDA_SRC,
-            functions=[
-                "pack_moe_w1_12bit_inter_cuda",
-                "pack_plain_12bit_cuda",
-                "unpack_moe_w1_inter_to_bf16_cuda",
-                "unpack_plain_to_bf16_cuda",
-                "moe_12bit_g1_g2_cuda",
-                "moe_12bit_prefill_bm32_cuda",
-                "lm_head_12bit_aiu_cuda",
-                "dense_qkv_12bit_aiu_cuda",
-            ],
-            extra_include_paths=[dg_inc, os.path.join(dg_inc, "actlize_v1.0.0")],
-            extra_cuda_cflags=["-O3"],
+            from torch.utils.cpp_extension import load_inline
+
+            cache_root = os.path.expanduser("~/.cache")
+            os.makedirs(cache_root, exist_ok=True)
+            build_dir = os.path.join(cache_root, mod_name)
+            lock_path = build_dir + ".lock"
+            with open(lock_path, "w") as lock_f:
+                fcntl.flock(lock_f, fcntl.LOCK_EX)
+                try:
+                    os.makedirs(build_dir, exist_ok=True)
+                    _MOD = load_inline(
+                        name=mod_name,
+                        cpp_sources=_CPP_HDR,
+                        cuda_sources=_CUDA_SRC,
+                        functions=[
+                            "pack_moe_w1_12bit_inter_cuda",
+                            "pack_plain_12bit_cuda",
+                            "unpack_moe_w1_inter_to_bf16_cuda",
+                            "unpack_plain_to_bf16_cuda",
+                            "moe_12bit_g1_g2_cuda",
+                            "moe_12bit_prefill_bm32_cuda",
+                            "lm_head_12bit_aiu_cuda",
+                            "dense_qkv_12bit_aiu_cuda",
+                        ],
+                        extra_include_paths=_find_deep_gemm_includes(),
+                        extra_cuda_cflags=["-O3"],
+                        build_directory=build_dir,
+                        verbose=False,
+                    )
+                finally:
+                    fcntl.flock(lock_f, fcntl.LOCK_UN)
+            return _MOD
+        except Exception as exc:
+            logger.warning("Failed to compile PPU 12-bit CUDA kernels: %s", exc)
+            _MOD_FAILED = True
+            return None
+
+
+def _verify_12bit_accuracy(W: torch.Tensor) -> bool:
+    """Fast GPU check ensuring 12-bit LUT reconstruction error stays >30-100x tighter than BF16."""
+    w2d = W.view(-1, W.shape[-1])
+    N, K = int(w2d.shape[0]), int(w2d.shape[1])
+    if (N & 15) != 0 or (K & 31) != 0:
+        return False
+    chunk_tiles = 4096
+    total_tiles = N // 16
+    sq_drop = 0.0
+    sq_tot = 0.0
+    max_drop = 0.0
+    for t0 in range(0, total_tiles, chunk_tiles):
+        t1 = min(total_tiles, t0 + chunk_tiles)
+        sub = w2d[t0 * 16 : t1 * 16]
+        u16 = sub.view(torch.uint16).to(torch.int32)
+        exp7 = ((u16 >> 8) & 0x7F).view(t1 - t0, 16 * K)
+        e_max = exp7.max(dim=1, keepdim=True).values
+        need_zero = (exp7 < (e_max - 7)).any(dim=1, keepdim=True)
+        in_lut = torch.where(
+            need_zero,
+            (exp7 == 0) | (exp7 >= (e_max - 6)),
+            exp7 >= (e_max - 7),
         )
-        return _MOD
+        sub_f = sub.float()
+        sq_tot += float(sub_f.pow(2).sum().item())
+        out_mask = ~in_lut.view_as(sub)
+        if out_mask.any():
+            dropped = sub_f[out_mask].abs()
+            md = float(dropped.max().item())
+            if md > max_drop:
+                max_drop = md
+            if max_drop > _MAX_ABS_DROP_ERR:
+                return False
+            sq_drop += float(dropped.pow(2).sum().item())
+    if sq_tot <= 0.0:
+        return True
+    rel_l2 = (sq_drop / sq_tot) ** 0.5
+    return rel_l2 <= _MAX_REL_L2_ERR and max_drop <= _MAX_ABS_DROP_ERR
 
 
 def pack_moe_weights_inplace(layer: torch.nn.Module) -> bool:
-    """Pack Qwen3.5 MoE (256, 1024, 2048) & (256, 2048, 512) weights into 12-bit PRMT-LUT8
-    and free raw BF16 storage via zero-byte strided-0 placeholders (saving ~15.5 GiB HBM)."""
+    """Pack MoE BF16 weights into 12-bit PRMT-LUT8 with automatic accuracy & VRAM guards."""
     if not is_ppu_12bit_enabled():
         return False
     w13 = getattr(layer, "w13_weight", None)
@@ -1108,36 +1226,62 @@ def pack_moe_weights_inplace(layer: torch.nn.Module) -> bool:
         return False
 
     mod = _get_mod()
+    if mod is None:
+        return False
     w13_c = w13.data.contiguous()
     w2_c = w2.data.contiguous()
+    if not (_verify_12bit_accuracy(w13_c) and _verify_12bit_accuracy(w2_c)):
+        return False
+
+    dev = w13.device
+    free_b, total_b = torch.cuda.mem_get_info(dev)
+    packed_need_b = int((w13_c.numel() + w2_c.numel()) * 1.5)
+    if free_b < packed_need_b + int(2.0 * (1024 ** 3)):
+        return False
+
     w1_packed = mod.pack_moe_w1_12bit_inter_cuda(w13_c)
     w2_packed = mod.pack_plain_12bit_cuda(w2_c)
-    dev = w13.device
 
-    global _KEPT_W1_BF16_COUNT
-    # Retain raw BF16 W1 on first 13 layers (13.96 GB, still smaller than Wave 18's 65.5 GB
-    # -> >=4.3M KV tokens!) so M>2560 prefill skips unpack on 13/40 layers (-11ms/prefill).
-    if _KEPT_W1_BF16_COUNT < _MAX_KEEP_W1_BF16_LAYERS:
+    # Dynamic VRAM-aware raw BF16 retention (runs after all model weights are loaded):
+    # Reserve >=28% of VRAM (>=12 GiB) for KV cache before keeping extra W1 BF16 copies,
+    # and >=36% (>=18 GiB) before keeping extra W2 BF16 copies.
+    free_after, total_b = torch.cuda.mem_get_info(dev)
+    kv_reserve_w1 = max(int(total_b * 0.28), 12 * (1024 ** 3))
+    kv_reserve_w2 = max(int(total_b * 0.36), 18 * (1024 ** 3))
+
+    global _KEPT_W1_BF16_COUNT, _KEPT_W2_BF16_COUNT
+    if _MAX_KEEP_W1_ENV is not None:
+        keep_w1 = _KEPT_W1_BF16_COUNT < int(_MAX_KEEP_W1_ENV)
+    else:
+        keep_w1 = free_after >= kv_reserve_w1
+
+    if keep_w1:
         layer.w13_weight.data = w13_c
         layer.w13_weight._ppu_bf16_kept = True
         _KEPT_W1_BF16_COUNT += 1
     else:
         dummy_w13 = torch.zeros((1,), dtype=torch.bfloat16, device=dev).as_strided(
-            (256, 1024, 2048), (0, 0, 0)
+            tuple(w13_c.shape), (0, 0, 0)
         )
         layer.w13_weight.data = dummy_w13
         layer.w13_weight._ppu_bf16_kept = False
-    global _KEPT_W2_BF16_COUNT
-    if _KEPT_W2_BF16_COUNT < _MAX_KEEP_W2_BF16_LAYERS:
+
+    if _MAX_KEEP_W2_ENV is not None:
+        keep_w2 = _KEPT_W2_BF16_COUNT < int(_MAX_KEEP_W2_ENV)
+    else:
+        keep_w2 = free_after >= kv_reserve_w2
+
+    if keep_w2:
         layer.w2_weight.data = w2_c
         layer.w2_weight._ppu_bf16_kept = True
         _KEPT_W2_BF16_COUNT += 1
     else:
         dummy_w2 = torch.zeros((1,), dtype=torch.bfloat16, device=dev).as_strided(
-            (256, 2048, 512), (0, 0, 0)
+            tuple(w2_c.shape), (0, 0, 0)
         )
         layer.w2_weight.data = dummy_w2
         layer.w2_weight._ppu_bf16_kept = False
+
     layer.w13_weight._ppu_12bit = w1_packed
     layer.w2_weight._ppu_12bit = w2_packed
     return True
@@ -1156,6 +1300,15 @@ def _get_prefill_scratch(num_elems: int, device: torch.device) -> torch.Tensor:
     return _PREFILL_SCRATCH[:num_elems]
 
 
+def _lazy_cache_store(w: torch.Tensor, dst: torch.Tensor) -> None:
+    wid = id(w)
+    _LAZY_W1_CACHE[wid] = dst
+    try:
+        weakref.finalize(w, _LAZY_W1_CACHE.pop, wid, None)
+    except TypeError:
+        pass
+
+
 def unpack_moe_w1_for_prefill(w1: torch.Tensor) -> torch.Tensor:
     if getattr(w1, "_ppu_bf16_kept", False):
         return w1
@@ -1167,14 +1320,14 @@ def unpack_moe_w1_for_prefill(w1: torch.Tensor) -> torch.Tensor:
         return w1
     mod = _get_mod()
     lo, hi, luts = packed
-    # Lazily cache unpacked BF16 W1 in post-KV-allocation free headroom while keeping >=4.5 GB free!
     if not torch.cuda.is_current_stream_capturing():
-        free_b, _ = torch.cuda.mem_get_info(w1.device)
+        free_b, total_b = torch.cuda.mem_get_info(w1.device)
         need_b = int(w1.numel()) * 2
-        if free_b - need_b >= int(1.2 * (1024 ** 3)):
+        reserve_b = max(int(2.0 * (1024 ** 3)), int(total_b * 0.015))
+        if free_b - need_b >= reserve_b:
             dst = torch.empty(w1.shape, dtype=torch.bfloat16, device=w1.device)
             mod.unpack_moe_w1_inter_to_bf16_cuda(lo, hi, luts, dst)
-            _LAZY_W1_CACHE[id(w1)] = dst
+            _lazy_cache_store(w1, dst)
             return dst
     dst = _get_prefill_scratch(int(w1.numel()), w1.device).view(w1.shape)
     mod.unpack_moe_w1_inter_to_bf16_cuda(lo, hi, luts, dst)
@@ -1193,12 +1346,13 @@ def unpack_moe_w2_for_prefill(w2: torch.Tensor) -> torch.Tensor:
     mod = _get_mod()
     lo, hi, luts = packed
     if not torch.cuda.is_current_stream_capturing():
-        free_b, _ = torch.cuda.mem_get_info(w2.device)
+        free_b, total_b = torch.cuda.mem_get_info(w2.device)
         need_b = int(w2.numel()) * 2
-        if free_b - need_b >= int(1.2 * (1024 ** 3)):
+        reserve_b = max(int(2.0 * (1024 ** 3)), int(total_b * 0.015))
+        if free_b - need_b >= reserve_b:
             dst = torch.empty(w2.shape, dtype=torch.bfloat16, device=w2.device)
             mod.unpack_plain_to_bf16_cuda(lo, hi, luts, dst)
-            _LAZY_W1_CACHE[id(w2)] = dst
+            _lazy_cache_store(w2, dst)
             return dst
     dst = _get_prefill_scratch(int(w2.numel()), w2.device).view(w2.shape)
     mod.unpack_plain_to_bf16_cuda(lo, hi, luts, dst)
@@ -1211,14 +1365,15 @@ def try_ppu_12bit_moe_prefill(
     w2: torch.Tensor,
     topk_ids: torch.Tensor,
 ):
-    """Direct 12-bit TensorCore MoE G1_SiLU + G2 (BM=32) for 129 <= M <= 2560 (zero unpack!)."""
+    """Direct 12-bit TensorCore MoE G1_SiLU + G2 (BM=32) for 129 <= M <= 512 (zero unpack)."""
     w1_p = getattr(w1, "_ppu_12bit", None)
     w2_p = getattr(w2, "_ppu_12bit", None)
     if w1_p is None or w2_p is None:
         return None
     M = int(hidden_states.shape[0])
-    _max_m_12p = 512
-    if M <= 128 or M > _max_m_12p or hidden_states.shape[1] != 2048 or topk_ids.shape[1] != 8:
+    if M <= 128 or M > 512 or hidden_states.shape[1] != 2048 or topk_ids.shape[1] != 8:
+        return None
+    if hidden_states.dtype != torch.bfloat16:
         return None
     from sglang.srt.layers import deep_gemm_wrapper
 
@@ -1232,6 +1387,8 @@ def try_ppu_12bit_moe_prefill(
     out2 = torch.empty((num_pairs, 512), dtype=torch.bfloat16, device=dev)
     out3 = torch.empty((num_pairs, 2048), dtype=torch.bfloat16, device=dev)
     mod = _get_mod()
+    if mod is None:
+        return None
     mod.moe_12bit_prefill_bm32_cuda(
         hidden_states.contiguous(),
         w1_p[0], w1_p[1], w1_p[2],
@@ -1247,14 +1404,15 @@ def try_ppu_12bit_moe_decode(
     w2: torch.Tensor,
     topk_ids: torch.Tensor,
 ):
-    """Run 12-bit PRMT-LUT8 TensorCore MoE G1_SiLU + G2 for 1 <= M <= 128.
-    Returns (out3, inv_perm) or None if ineligible."""
+    """Run 12-bit PRMT-LUT8 MoE G1_SiLU + G2 for M <= 128 (E=256, H=2048, I=512, topk=8)."""
     w1_p = getattr(w1, "_ppu_12bit", None)
     w2_p = getattr(w2, "_ppu_12bit", None)
     if w1_p is None or w2_p is None:
         return None
     M = int(hidden_states.shape[0])
     if M < 1 or M > 128 or hidden_states.shape[1] != 2048 or topk_ids.shape[1] != 8:
+        return None
+    if hidden_states.dtype != torch.bfloat16:
         return None
 
     from sglang.kernels.ops.ppu_decode_kernels import (
@@ -1277,6 +1435,8 @@ def try_ppu_12bit_moe_decode(
     out3 = torch.empty((num_pairs, 2048), dtype=torch.bfloat16, device=dev)
 
     mod = _get_mod()
+    if mod is None:
+        return None
     mod.moe_12bit_g1_g2_cuda(
         hidden_states.contiguous(),
         w1_p[0], w1_p[1], w1_p[2],
@@ -1284,6 +1444,34 @@ def try_ppu_12bit_moe_decode(
         out2, out3, eids_cs, sids, aligned_blks,
     )
     return out3, inv_perm.view(M, 8)
+
+
+def _pack_dense_cached(cache: dict, weight: torch.Tensor, N: int, K: int):
+    key = (weight.data_ptr(), getattr(weight, "_version", 0), N, K)
+    entry = cache.get(key)
+    if entry is not None:
+        return entry
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    mod = _get_mod()
+    if mod is None:
+        return None
+    w_c = weight.data.contiguous()
+    if not _verify_12bit_accuracy(w_c):
+        cache[key] = False
+        return False
+    free_b, _ = torch.cuda.mem_get_info(weight.device)
+    need_b = int(w_c.numel() * 1.5)
+    if free_b < need_b + int(2.0 * (1024 ** 3)):
+        cache[key] = False
+        return False
+    packed = mod.pack_plain_12bit_cuda(w_c)
+    cache[key] = packed
+    try:
+        weakref.finalize(weight, cache.pop, key, None)
+    except TypeError:
+        pass
+    return packed
 
 
 def prepack_lm_head(weight: torch.Tensor) -> bool:
@@ -1295,18 +1483,13 @@ def prepack_lm_head(weight: torch.Tensor) -> bool:
     N, K = int(weight.shape[0]), int(weight.shape[1])
     if N < 100000 or (N % 64 != 0) or K != 2048:
         return False
-    key = (weight.data_ptr(), N, K)
-    if key in _LM_HEAD_PACKED_CACHE:
-        return True
-    mod = _get_mod()
-    _LM_HEAD_PACKED_CACHE[key] = mod.pack_plain_12bit_cuda(weight.contiguous())
-    return True
+    return bool(_pack_dense_cached(_LM_HEAD_PACKED_CACHE, weight, N, K))
 
 
 def try_ppu_12bit_lm_head(
     x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
 ) -> bool:
-    """Run 12-bit PRMT-LUT8 AIU-DMA lm_head for 1 <= M <= 64 (248320x2048)."""
+    """Run 12-bit PRMT-LUT8 AIU-DMA lm_head for 1 <= M <= 64 (N>=100000, K=2048)."""
     if not is_ppu_12bit_enabled():
         return False
     M = int(x.shape[0])
@@ -1316,21 +1499,14 @@ def try_ppu_12bit_lm_head(
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         return False
-    # Never lazily allocate/pack inside CUDA graph capture!
-    key = (weight.data_ptr(), N, K)
-    packed = _LM_HEAD_PACKED_CACHE.get(key)
-    if packed is None:
-        if torch.cuda.is_current_stream_capturing():
-            return False
-        mod = _get_mod()
-        packed = mod.pack_plain_12bit_cuda(weight.contiguous())
-        _LM_HEAD_PACKED_CACHE[key] = packed
+    packed = _pack_dense_cached(_LM_HEAD_PACKED_CACHE, weight, N, K)
+    if not packed:
+        return False
     mod = _get_mod()
+    if mod is None:
+        return False
     mod.lm_head_12bit_aiu_cuda(x.contiguous(), packed[0], packed[1], packed[2], out)
     return True
-
-
-_QKV_12BIT_CACHE = {}
 
 
 def prepack_qkv_12bit(weight: torch.Tensor) -> bool:
@@ -1341,12 +1517,7 @@ def prepack_qkv_12bit(weight: torch.Tensor) -> bool:
     N, K = int(weight.shape[0]), int(weight.shape[1])
     if N not in (12288, 12352) or K != 2048:
         return False
-    key = (weight.data_ptr(), N, K)
-    if key in _QKV_12BIT_CACHE:
-        return True
-    mod = _get_mod()
-    _QKV_12BIT_CACHE[key] = mod.pack_plain_12bit_cuda(weight.contiguous())
-    return True
+    return bool(_pack_dense_cached(_QKV_12BIT_CACHE, weight, N, K))
 
 
 def try_ppu_12bit_qkvzba(
@@ -1361,14 +1532,11 @@ def try_ppu_12bit_qkvzba(
         return False
     if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
         return False
-    key = (weight.data_ptr(), N, K)
-    packed = _QKV_12BIT_CACHE.get(key)
-    if packed is None:
-        if torch.cuda.is_current_stream_capturing():
-            return False
-        mod = _get_mod()
-        packed = mod.pack_plain_12bit_cuda(weight.contiguous())
-        _QKV_12BIT_CACHE[key] = packed
+    packed = _pack_dense_cached(_QKV_12BIT_CACHE, weight, N, K)
+    if not packed:
+        return False
     mod = _get_mod()
+    if mod is None:
+        return False
     mod.dense_qkv_12bit_aiu_cuda(x.contiguous(), packed[0], packed[1], packed[2], out)
     return True

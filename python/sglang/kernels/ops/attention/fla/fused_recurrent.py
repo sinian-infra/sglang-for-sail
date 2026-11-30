@@ -392,11 +392,15 @@ def fused_recurrent_gated_delta_rule_packed_decode(
         )
 
         _cache = getattr(
-            fused_sigmoid_gating_delta_rule_update, "_ppu_cu_seqlens_cache", None
+            fused_recurrent_gated_delta_rule_packed_decode,
+            "_ppu_cu_seqlens_cache",
+            None,
         )
         if _cache is None:
             _cache = {}
-            fused_sigmoid_gating_delta_rule_update._ppu_cu_seqlens_cache = _cache
+            fused_recurrent_gated_delta_rule_packed_decode._ppu_cu_seqlens_cache = (
+                _cache
+            )
         _ckey = (B, a.device)
         _cu_seqlens = _cache.get(_ckey)
         if _cu_seqlens is None:

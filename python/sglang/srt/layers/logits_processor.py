@@ -1467,17 +1467,21 @@ class LogitsProcessor(nn.Module):
                 logits_buffer = torch.empty_like(logits, dtype=torch.float32)
             assert logits_buffer.dtype == torch.float
             return softcap_to_float32_logits(logits, softcap, logits_buffer)
-        # Wave 23: Skip BF16->FP32 cast (even when logits_buffer is present!) on PPU SM89
-        # when softcap & return_logprob are off; sampler runs native vectorized BF16 argmax/gumbel.
+        # Skip BF16->FP32 cast on PPU SM89 TP=1 when softcap, logprobs, and deterministic
+        # mode are disabled; Sampler runs native BF16 argmax/Gumbel and upcasts any other path.
         if (
             softcap is None
             and logits.is_cuda
             and logits.dtype == torch.bfloat16
+            and not self.return_full_logits
             and not getattr(logits_metadata, "return_logprob", False)
+            and not getattr(logits_metadata, "extend_return_logprob", False)
+            and get_parallel().tp_size == 1
         ):
             from sglang.kernels.ops.ppu_decode_kernels import is_ppu_sm89
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
-            if is_ppu_sm89():
+            if is_ppu_sm89() and not is_batch_invariant_mode_enabled():
                 return logits
         # The shared logits buffer is keyed by vocab width and rows; skip it
         # when this batch has a different logits shape than the graph buffer.
@@ -1491,17 +1495,6 @@ class LogitsProcessor(nn.Module):
             logits_buffer.copy_(logits)
             logits = logits_buffer
         else:
-            # Wave 22: Skip BF16->FP32 cast on PPU SM89 when softcap/buffer/logprob are absent;
-            # sampler runs vectorized BF16 argmax / Gumbel-Max directly and upcasts any fallback.
-            if (
-                logits.is_cuda
-                and logits.dtype == torch.bfloat16
-                and not getattr(logits_metadata, "return_logprob", False)
-            ):
-                from sglang.kernels.ops.ppu_decode_kernels import is_ppu_sm89
-
-                if is_ppu_sm89():
-                    return logits
             logits = logits.float()
         return logits
 

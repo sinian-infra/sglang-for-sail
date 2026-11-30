@@ -249,6 +249,8 @@ class Qwen2MoeMLP(nn.Module):
             and x.shape[1] == 2048
             and x.dtype == torch.bfloat16
             and getattr(self.gate_up_proj, "bias", None) is None
+            and getattr(self.gate_up_proj, "weight", None) is not None
+            and self.gate_up_proj.weight.dtype == torch.bfloat16
             and tuple(self.gate_up_proj.weight.shape) == (1024, 2048)
         ):
             from sglang.kernels.ops.ppu_decode_kernels import try_ppu_se13_silu
@@ -994,6 +996,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         _prefill_ppu_consumed = [False]
         if (
             not staged
+            and self.tp_size == 1
+            and getattr(self, "ep_size", 1) == 1
             and use_fused_gate
             and shared_output is not None
             and self.shared_expert_gate is not None
@@ -1101,6 +1105,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             _eager_ppu_consumed = [False]
             if (
                 not defer_finalize
+                and self.tp_size == 1
+                and getattr(self, "ep_size", 1) == 1
                 and use_fused_gate
                 and shared_output is not None
                 and self.shared_expert_gate is not None

@@ -190,6 +190,8 @@ class Sampler(nn.Module):
         _trace_e2e_sampler("preprocess_returned")
         target_logprobs = None
         if logprob_logits is not None:
+            if logprob_logits.dtype != torch.float32:
+                logprob_logits = logprob_logits.float()
             logprob_logits = self._preprocess_logits(logprob_logits, sampling_info)
             if sampling_info.is_all_greedy or SGLANG_RETURN_ORIGINAL_LOGPROB:
                 target_logprobs = torch.nn.functional.log_softmax(
@@ -219,7 +221,9 @@ class Sampler(nn.Module):
                     try_ppu_fast_argmax,
                 )
 
-                _ppu_am = try_ppu_fast_argmax(logits)
+                _ppu_am = (
+                    try_ppu_fast_argmax(logits) if not self.enable_deterministic else None
+                )
                 if _ppu_am is not None:
                     batch_next_token_ids = _ppu_am
                 else:

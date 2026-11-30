@@ -145,12 +145,17 @@ def chunk_fwd_o(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    o = torch.empty_like(v)
+    from sglang.srt.utils import is_sail as _is_sail_chunk_o
+
+    _on_sail = _is_sail_chunk_o()
+    o = torch.empty_like(v) if _on_sail else torch.zeros_like(v)
 
     def grid(meta):
         return (triton.cdiv(V, meta["BV"]), NT, B * H)
 
-    _bv, _nw, _ns = (128, 8, 3) if (V == 128 and K == 128 and BT == 64) else (64, 4, 2)
+    _bv, _nw, _ns = (
+        (128, 8, 3) if (_on_sail and V == 128 and K == 128 and BT == 64) else (64, 4, 2)
+    )
     chunk_fwd_kernel_o[grid](
         q,
         k,

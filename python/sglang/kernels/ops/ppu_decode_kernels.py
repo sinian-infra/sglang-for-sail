@@ -21,9 +21,13 @@ Kernels:
 
 from __future__ import annotations
 
+import fcntl
+import glob
 import hashlib
+import importlib.util
 import logging
 import os
+import threading
 from typing import Optional, Tuple
 
 import torch
@@ -4854,16 +4858,60 @@ def check_and_clear_done_post_moe_norm(norm_mod, x: torch.Tensor, residual: torc
     return mod_ref is norm_mod and x.data_ptr() == x_ptr and residual.data_ptr() == r_ptr
 
 
+_MOD_BUILD_LOCK = threading.Lock()
+
+
 def is_ppu_sm89() -> bool:
     global _IS_PPU_SM89
     if _IS_PPU_SM89 is None:
         try:
-            props = torch.cuda.get_device_properties(torch.cuda.current_device())
-            sm = props.major * 10 + props.minor
-            _IS_PPU_SM89 = sm >= 89 and props.multi_processor_count == 39
+            from sglang.srt.utils import is_sail
+
+            if not is_sail():
+                _IS_PPU_SM89 = False
+            else:
+                props = torch.cuda.get_device_properties(torch.cuda.current_device())
+                sm = props.major * 10 + props.minor
+                _IS_PPU_SM89 = sm >= 89 and props.multi_processor_count == 39
         except Exception:
             _IS_PPU_SM89 = False
     return _IS_PPU_SM89
+
+
+def _find_deep_gemm_includes() -> list[str]:
+    import deep_gemm
+
+    dg_inc = os.path.join(os.path.dirname(deep_gemm.__file__), "include")
+    incs = [dg_inc]
+    for sub in sorted(glob.glob(os.path.join(dg_inc, "actlize*"))):
+        if os.path.isdir(sub):
+            incs.append(sub)
+    return incs
+
+
+def _decode_ext_name() -> str:
+    h = hashlib.sha256((_CUDA_SRC + _CPP_DECLS + "fastmath_v2").encode("utf-8")).hexdigest()[:12]
+    return f"sglang_ppu_decode_kernels_{h}"
+
+
+def _try_load_prebuilt(mod_name: str):
+    search_dirs = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "_ppu_prebuilt"),
+        "/opt/sglang_ppu_aot",
+    ]
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        for so_path in sorted(glob.glob(os.path.join(d, f"{mod_name}*.so"))):
+            try:
+                spec = importlib.util.spec_from_file_location(mod_name, so_path)
+                if spec is not None and spec.loader is not None:
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    return mod
+            except Exception as exc:
+                logger.warning("Failed to load prebuilt %s: %s", so_path, exc)
+    return None
 
 
 def _get_mod():
@@ -4872,63 +4920,78 @@ def _get_mod():
         return _MOD
     if _MOD_FAILED or not is_ppu_sm89():
         return None
-    try:
-        import deep_gemm
-        from torch.utils.cpp_extension import load_inline
+    with _MOD_BUILD_LOCK:
+        if _MOD is not None:
+            return _MOD
+        if _MOD_FAILED:
+            return None
+        try:
+            mod_name = _decode_ext_name()
+            prebuilt = _try_load_prebuilt(mod_name)
+            if prebuilt is not None:
+                _MOD = prebuilt
+                return _MOD
 
-        dg_inc = os.path.join(os.path.dirname(deep_gemm.__file__), "include")
-        h = hashlib.sha256((_CUDA_SRC + "fastmath").encode("utf-8")).hexdigest()[:12]
-        build_dir = os.path.expanduser(f"~/.cache/sglang_ppu_decode_kernels_{h}")
-        os.makedirs(build_dir, exist_ok=True)
-        _MOD = load_inline(
-            name=f"sglang_ppu_decode_kernels_{h}",
-            cpp_sources=_CPP_DECLS,
-            cuda_sources=_CUDA_SRC,
-            functions=[
-                "moe_gemv_bf16_cuda",
-                "moe9_bf16_cuda",
-                "aiu_softmax_mega_gate_cuda",
-                "gdn_3in1_decode_cuda",
-                "gdn_2in1_decode_cuda",
-                "silu_mul_and_g2_sids_512_cuda",
-                "fused_ep_gather_shared_gate_add_2048_cuda",
-                "lm_head_cutefree_cuda",
-                "dense_gemv_smallm_cuda",
-                "gemma_fused_add_rmsnorm_2048_cuda",
-                "rmsnorm_gated_128_cuda",
-                "fused_cast_fp8_store_kv_cuda",
-                "qk_norm_rope_gate_fp8_store_kv_cuda",
-                "qkvzba_conv1d_update_cuda",
-                "gdn_2in1_splitv4_cuda",
-                "dense_cutefree_smallm_cuda",
-                "moe9_bf16_norm_cuda",
-                "fused_ep_gather_shared_gate_add_rmsnorm_2048_cuda",
-                "fast_moe_align_256_cuda",
-                "silu_mul_512_only_cuda",
-                "qkvzba_conv1d_vec8_cuda",
-                    "fused_gumbel_sample_cuda",
-                    "qkvzba_conv1d_vec8_s3_cuda",
-                    "fast_argmax_cuda",
-                    "causal_conv1d_prefill_chunk_cuda",
-                    "aiu_mega_gate_align_cuda",
-                    "se13_silu_cutefree_cuda",
-                    "gdn_3in1_vec8_s3_cuda",
-                    "qk_norm_rope_gate_bf16_warp_cuda",
-                    "qk_norm_rope_gate_fp8_warp_cuda",
-                    "sigmoid_mul_inplace_vec8_cuda",
-                    "rmsnorm_gated_128_prefill_cuda",
-                    "causal_conv1d_split_l2norm_prefill_cuda",
-            ],
-            extra_include_paths=[dg_inc, os.path.join(dg_inc, "actlize_v1.0.0")],
-            extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
-            build_directory=build_dir,
-            verbose=False,
-        )
-        return _MOD
-    except Exception as exc:
-        logger.warning("Failed to compile PPU decode CUDA kernels: %s", exc)
-        _MOD_FAILED = True
-        return None
+            from torch.utils.cpp_extension import load_inline
+
+            cache_root = os.path.expanduser("~/.cache")
+            os.makedirs(cache_root, exist_ok=True)
+            build_dir = os.path.join(cache_root, mod_name)
+            lock_path = build_dir + ".lock"
+            with open(lock_path, "w") as lock_f:
+                fcntl.flock(lock_f, fcntl.LOCK_EX)
+                try:
+                    os.makedirs(build_dir, exist_ok=True)
+                    _MOD = load_inline(
+                        name=mod_name,
+                        cpp_sources=_CPP_DECLS,
+                        cuda_sources=_CUDA_SRC,
+                        functions=[
+                            "moe_gemv_bf16_cuda",
+                            "moe9_bf16_cuda",
+                            "aiu_softmax_mega_gate_cuda",
+                            "gdn_3in1_decode_cuda",
+                            "gdn_2in1_decode_cuda",
+                            "silu_mul_and_g2_sids_512_cuda",
+                            "fused_ep_gather_shared_gate_add_2048_cuda",
+                            "lm_head_cutefree_cuda",
+                            "dense_gemv_smallm_cuda",
+                            "gemma_fused_add_rmsnorm_2048_cuda",
+                            "rmsnorm_gated_128_cuda",
+                            "fused_cast_fp8_store_kv_cuda",
+                            "qk_norm_rope_gate_fp8_store_kv_cuda",
+                            "qkvzba_conv1d_update_cuda",
+                            "gdn_2in1_splitv4_cuda",
+                            "dense_cutefree_smallm_cuda",
+                            "moe9_bf16_norm_cuda",
+                            "fused_ep_gather_shared_gate_add_rmsnorm_2048_cuda",
+                            "fast_moe_align_256_cuda",
+                            "qkvzba_conv1d_vec8_cuda",
+                            "fused_gumbel_sample_cuda",
+                            "qkvzba_conv1d_vec8_s3_cuda",
+                            "fast_argmax_cuda",
+                            "causal_conv1d_prefill_chunk_cuda",
+                            "aiu_mega_gate_align_cuda",
+                            "se13_silu_cutefree_cuda",
+                            "gdn_3in1_vec8_s3_cuda",
+                            "qk_norm_rope_gate_bf16_warp_cuda",
+                            "qk_norm_rope_gate_fp8_warp_cuda",
+                            "sigmoid_mul_inplace_vec8_cuda",
+                            "rmsnorm_gated_128_prefill_cuda",
+                            "causal_conv1d_split_l2norm_prefill_cuda",
+                        ],
+                        extra_include_paths=_find_deep_gemm_includes(),
+                        extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
+                        build_directory=build_dir,
+                        verbose=False,
+                    )
+                finally:
+                    fcntl.flock(lock_f, fcntl.LOCK_UN)
+            return _MOD
+        except Exception as exc:
+            logger.warning("Failed to compile PPU decode CUDA kernels: %s", exc)
+            _MOD_FAILED = True
+            return None
 
 
 def ppu_moe_gemv_bf16(
@@ -5334,22 +5397,6 @@ def try_ppu_fast_moe_align_256(
     inv_perm = torch.empty((M * 8,), dtype=torch.int32, device=dev)
     mod.fast_moe_align_256_cuda(topk_ids, m_rows, eids_cs, sids, g2_sids, aligned_blks, inv_perm)
     return m_rows, eids_cs, sids, g2_sids, aligned_blks, inv_perm
-
-
-def try_ppu_silu_mul_512_only(in1: torch.Tensor, out2: torch.Tensor) -> bool:
-    mod = _get_mod()
-    if (
-        mod is None
-        or in1.ndim != 2
-        or in1.shape[1] != 1024
-        or out2.shape != (in1.shape[0], 512)
-        or in1.dtype != torch.bfloat16
-        or out2.dtype != torch.bfloat16
-        or not (in1.is_contiguous() and out2.is_contiguous())
-    ):
-        return False
-    mod.silu_mul_512_only_cuda(in1, out2)
-    return True
 
 
 def try_ppu_dense_cutefree_smallm(
@@ -5903,12 +5950,17 @@ def prepack_se13_inter(weight: torch.Tensor) -> bool:
         or tuple(weight.shape) != (1024, 2048)
     ):
         return False
-    if getattr(weight, "_ppu_se13_inter", None) is not None:
+    ver = getattr(weight, "_version", 0)
+    if (
+        getattr(weight, "_ppu_se13_inter", None) is not None
+        and getattr(weight, "_ppu_se13_inter_ver", -1) == ver
+    ):
         return True
     w = weight.data.contiguous()
     g = w[:512].view(32, 16, 2048)
     u = w[512:].view(32, 16, 2048)
     weight._ppu_se13_inter = torch.stack([g, u], dim=1).reshape(1024, 2048).contiguous()
+    weight._ppu_se13_inter_ver = ver
     return True
 
 
@@ -5927,8 +5979,9 @@ def try_ppu_se13_silu(
     M = int(x.shape[0])
     if M < 1 or M > 128:
         return None
+    ver = getattr(weight, "_version", 0)
     w_inter = getattr(weight, "_ppu_se13_inter", None)
-    if w_inter is None:
+    if w_inter is None or getattr(weight, "_ppu_se13_inter_ver", -1) != ver:
         if torch.cuda.is_current_stream_capturing():
             return None
         if not prepack_se13_inter(weight):

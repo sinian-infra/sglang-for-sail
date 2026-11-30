@@ -21,7 +21,11 @@ from sglang.kernels.ops.attention.fla.utils import (
 
 NUM_WARPS = [2, 4] if is_nvidia_hopper else [2, 4, 8, 16]
 CHUNK_SIZE = 64
-GDN_CHUNK_H_BV = int(os.getenv("SGLANG_GDN_CHUNK_H_BV", "64"))
+from sglang.srt.utils import is_sail as _is_sail_chunk_h
+
+GDN_CHUNK_H_BV = int(
+    os.getenv("SGLANG_GDN_CHUNK_H_BV", "64" if _is_sail_chunk_h() else "32")
+)
 GDN_CHUNK_H_NUM_WARPS = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_WARPS", "4"))
 GDN_CHUNK_H_NUM_STAGES = int(os.getenv("SGLANG_GDN_CHUNK_H_NUM_STAGES", "2"))
 
