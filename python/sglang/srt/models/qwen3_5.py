@@ -145,7 +145,9 @@ from sglang.srt.utils import (
     cpu_has_amx_support,
     get_bool_env_var,
     is_cpu,
+    get_device_sm,
     is_cuda,
+    is_sail,
     is_gfx95_supported,
     is_hip,
     is_npu,
@@ -158,6 +160,7 @@ from sglang.srt.utils.hf_transformers_utils import get_processor, get_rope_confi
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
+_is_ppu_sm89 = is_sail() and get_device_sm() >= 89
 _is_npu = is_npu()
 _is_cpu = is_cpu()
 _is_gfx95 = is_gfx95_supported()
@@ -861,9 +864,9 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             not _use_aiter
             and self._fused_in_proj_weight is not None
             and hidden_states.dtype == torch.bfloat16
-            # Measured on cuBLAS above ~1k rows:
-            # the merged (m, 4120) GEMM is ~10% slower than the two separate GEMMs.
-            and hidden_states.shape[0] <= 1024
+            # Measured on cuBLAS above ~1k rows (and on PPU SM89+ above 128 rows):
+            # the merged GEMM is slower than the two separate GEMMs on large prefill.
+            and hidden_states.shape[0] <= (128 if _is_ppu_sm89 else 1024)
         ):
             fused_out = bf16_gemm_dispatch(
                 hidden_states, self._fused_in_proj_weight, None
@@ -1876,7 +1879,10 @@ class Qwen3_5ForCausalLM(nn.Module):
         return self.embed_tokens
 
     def prepare_before_cuda_graph_capture(self, model_runner) -> None:
-        if _use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES:
+        if (
+            (_use_aiter and self.config.model_type in _QWEN3_5_ROCM_PACKED_MODEL_TYPES)
+            or _is_ppu_sm89
+        ):
             packed = 0
             for module in self.modules():
                 if isinstance(module, Qwen3_5GatedDeltaNet):

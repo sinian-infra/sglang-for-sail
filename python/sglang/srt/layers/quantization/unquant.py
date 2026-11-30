@@ -122,23 +122,21 @@ _PPU_BF16_DENSE_DEVICE_SM = get_device_sm() if _is_ppu else 0
 def _ppu_bf16_dense_enabled() -> bool:
     """Whether the unquantized BF16 dense GEMM may take the PPU DeepGEMM path.
 
-    OFF by default (see envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16): on 810E the
-    DeepGEMM path is slower than the acblas/vendor GEMM it replaces (see the
-    linked issue), so it stays opt-in pending DeepGEMM-side tuning. The env is
-    read per call so the value can also come from ServerArgs after import.
+    On PPU1.5 (SM89+, e.g. ZW-M890P), DeepGEMM BF16 beats acblas across decode
+    and prefill shapes, so auto-enable by default unless explicitly disabled via
+    SGLANG_SAIL_DEEPGEMM_DENSE_BF16=0. Keep PPU1.0 (SM80) opt-in.
     """
+    if not _is_ppu:
+        return False
+    if envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+        sw = envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+    else:
+        sw = _PPU_BF16_DENSE_DEVICE_SM >= 89
     return (
-        _is_ppu
-        and envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+        sw
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
         and _PPU_BF16_DENSE_DEVICE_SM >= _PPU_BF16_DENSE_MIN_SM
-        # Batch-invariant mode replaces aten::mm/aten::addmm with deterministic
-        # kernels, but it cannot intercept this opaque kernel call, so routing
-        # here would silently opt the layer out of --enable-deterministic-
-        # inference. Keep the acblas path, same as `_can_accumulate_into_addend`.
         and not is_batch_invariant_mode_enabled()
-        # Keep Dynamo/export graphs untouched: the tested scope of this patch
-        # is eager/CUDA-graph inference only.
         and not torch.compiler.is_compiling()
     )
 
@@ -166,7 +164,25 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
     ):
         return False
     n, k = weight.shape
-    return n % 2 == 0 and k % 16 == 0 and x.shape[-1] % 16 == 0
+    if not (n % 2 == 0 and k % 16 == 0 and x.shape[-1] % 16 == 0):
+        return False
+    # On SM89+ auto mode (when user did not force SGLANG_SAIL_DEEPGEMM_DENSE_BF16=1),
+    # keep shape pockets where acblas outperforms DeepGEMM on ZW-M890P.
+    if _PPU_BF16_DENSE_DEVICE_SM >= 89 and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+        m = x.numel() // x.shape[-1]
+        if m > 128:
+            return False
+        if 32 <= m <= 128 and 8192 <= n < 65536 and k <= 2048:
+            return False
+        if m == 1 and n <= 2048 and k <= 2048:
+            return False
+        if m <= 4 and n < 64:
+            return False
+        if m == 64 and n <= 2048 and k <= 2048:
+            return False
+        if 64 <= m <= 128 and ((n <= 256 and k <= 2048) or k <= 512):
+            return False
+    return True
 
 
 def _ppu_gemm_nt_bf16_fake(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:
@@ -232,14 +248,17 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
     _PPU_BF16_DENSE_STATS["hit"] += 1
     # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
     # validation; keep the message and cadence stable.
-    if _PPU_BF16_DENSE_STATS["hit"] <= 20 or _PPU_BF16_DENSE_STATS["hit"] % 500 == 0:
-        logger.warning(
-            "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
-            _PPU_BF16_DENSE_STATS["hit"],
-            m,
-            weight.shape[0],
-            weight.shape[1],
-        )
+    if envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+        if _PPU_BF16_DENSE_STATS["hit"] <= 20 or _PPU_BF16_DENSE_STATS["hit"] % 500 == 0:
+            logger.warning(
+                "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",
+                _PPU_BF16_DENSE_STATS["hit"],
+                m,
+                weight.shape[0],
+                weight.shape[1],
+            )
+    elif _PPU_BF16_DENSE_STATS["hit"] == 1:
+        logger.info("Auto-enabled PPU SM89+ hybrid DeepGEMM BF16 dense GEMM.")
     return out.view(*x_shapes[:-1], -1)
 
 
@@ -560,6 +579,12 @@ def _bf16_gemm_dispatch_impl(
     bias: Optional[torch.Tensor],
     addend: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    if (
+        addend is None
+        and _ppu_bf16_dense_enabled()
+        and _is_k_major_bf16_dense(x, weight, bias)
+    ):
+        return _ppu_bf16_dense_linear(x, weight)
     m = x.numel() // x.shape[-1]
     if _enable_bf16_splitk_gemm and use_bf16_splitk_gemm(
         m, weight.shape[0], weight.shape[1]

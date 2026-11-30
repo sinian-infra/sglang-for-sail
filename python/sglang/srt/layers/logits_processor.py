@@ -1254,9 +1254,28 @@ class LogitsProcessor(nn.Module):
                     hidden_states.bfloat16(), lm_head.weight.T.bfloat16()
                 )
             else:
-                logits = torch.matmul(
-                    hidden_states.to(lm_head.weight.dtype), lm_head.weight.T
-                )
+                x_lm = hidden_states.to(lm_head.weight.dtype)
+                if (
+                    embedding_bias is None
+                    and x_lm.dtype == torch.bfloat16
+                    and lm_head.weight.dtype == torch.bfloat16
+                    and 1 <= x_lm.shape[0] <= 128
+                    and x_lm.is_contiguous()
+                    and lm_head.weight.is_contiguous()
+                ):
+                    from sglang.srt.layers.quantization.unquant import (
+                        _is_k_major_bf16_dense,
+                        _ppu_bf16_dense_enabled,
+                        _ppu_bf16_dense_linear,
+                    )
+                    if _ppu_bf16_dense_enabled() and _is_k_major_bf16_dense(
+                        x_lm, lm_head.weight, None
+                    ):
+                        logits = _ppu_bf16_dense_linear(x_lm, lm_head.weight)
+                    else:
+                        logits = torch.matmul(x_lm, lm_head.weight.T)
+                else:
+                    logits = torch.matmul(x_lm, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
