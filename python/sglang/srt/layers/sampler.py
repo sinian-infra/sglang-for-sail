@@ -213,7 +213,15 @@ class Sampler(nn.Module):
                 )
                 _aiter_greedy_sample(batch_next_token_ids, logits)
             else:
-                batch_next_token_ids = torch.argmax(logits, -1)
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    try_ppu_fast_argmax,
+                )
+
+                _ppu_am = try_ppu_fast_argmax(logits)
+                if _ppu_am is not None:
+                    batch_next_token_ids = _ppu_am
+                else:
+                    batch_next_token_ids = torch.argmax(logits, -1)
             _trace_e2e_sampler(
                 "greedy_returned", output_shape=tuple(batch_next_token_ids.shape)
             )
@@ -270,6 +278,35 @@ class Sampler(nn.Module):
                 )
                 if return_logprob and not SGLANG_RETURN_ORIGINAL_LOGPROB:
                     logprobs = logprobs_via_logsoftmax_kernel
+            elif (
+                simple_sampling_case
+                and not return_logprob
+                and not return_sampling_mask
+                and not self.enable_deterministic
+                and sampling_info.sampling_seed is None
+            ):
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    try_ppu_fused_gumbel_sample,
+                )
+
+                _ppu_tok = try_ppu_fused_gumbel_sample(
+                    logits, sampling_info.temperatures
+                )
+                if _ppu_tok is not None:
+                    batch_next_token_ids = _ppu_tok
+                else:
+                    logits.div_(sampling_info.temperatures)
+                    logits[:] = sampler_softmax(logits)
+                    probs = logits
+                    batch_next_token_ids, sampling_mask_capture = (
+                        self._sample_from_probs(
+                            probs,
+                            sampling_info,
+                            positions,
+                            simple_sampling_case,
+                        )
+                    )
+                    del probs
             else:
                 # Standard path: do softmax and sample from probs.
                 logits.div_(sampling_info.temperatures)

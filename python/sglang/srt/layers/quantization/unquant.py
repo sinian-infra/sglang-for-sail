@@ -172,7 +172,7 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
         m = x.numel() // x.shape[-1]
         if m > 128:
             if m >= 1024 and (
-                (n in (12288, 12352, 9216) and k == 2048)
+                (n in (12288, 12352, 10240, 9216) and k == 2048)
                 or (n == 2048 and k in (4096, 512))
                 or (m >= 2048 and n == 1024 and k == 2048)
             ):
@@ -184,7 +184,7 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
             return False
         if 48 <= m <= 128 and n <= 256 and k <= 2048:
             return False
-        if 65 <= m <= 128 and k <= 512:
+        if k <= 512 and (25 <= m <= 56 or 65 <= m <= 128):
             return False
     return True
 
@@ -220,7 +220,7 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
             dtype=torch.bfloat16,
             device=x.device,
         )
-    if 1 <= m <= 128 and weight.shape[0] >= 100000 and x_shapes[-1] == 2048:
+    if 1 <= m <= 16 and weight.shape[0] >= 100000 and x_shapes[-1] == 2048:
         from sglang.kernels.ops.ppu_decode_kernels import try_ppu_lm_head_cutefree
 
         _out_lm = torch.empty(

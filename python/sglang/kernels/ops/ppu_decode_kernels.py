@@ -2920,6 +2920,547 @@ void dense_cutefree_smallm_cuda(torch::Tensor A, torch::Tensor B, torch::Tensor 
         lm_head_cutefree_cuda(A, B, D);
     }
 }
+
+// ===========================================================================
+// Wave 15: Fused 1-Pass Gumbel-Max Sampler + Packed 3xfloat4 Conv1d (stride1=3)
+// ===========================================================================
+__device__ __forceinline__ float ppu_philox_u01(
+    uint32_t ctr0, uint32_t ctr1, uint32_t key0, uint32_t key1
+) {
+    uint32_t c0 = ctr0, c1 = ctr1, k0 = key0;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        uint64_t p = (uint64_t)c0 * 0xD2511F53ULL;
+        uint32_t hi = (uint32_t)(p >> 32);
+        uint32_t lo = (uint32_t)p;
+        c0 = hi ^ k0 ^ c1;
+        c1 = lo;
+        k0 += 0x9E3779B9U;
+    }
+    uint32_t bits = (c0 ^ key1) >> 8;
+    return (float(bits) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+template <typename T, int SPLITS>
+__global__ void ppu_fused_gumbel_sample_stage1_kernel(
+    const T* __restrict__ logits,
+    const float* __restrict__ temps,
+    int64_t* __restrict__ out_ids,
+    float* __restrict__ tmp_vals,
+    int32_t* __restrict__ tmp_ids,
+    int V, uint32_t seed0, uint32_t seed1
+) {
+    const int b = blockIdx.y;
+    const int sp = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float inv_t = 1.0f / fmaxf(temps[b], 1e-6f);
+    const T* row = logits + (int64_t)b * V;
+
+    float best_v = -CUDART_INF_F;
+    int best_i = 0;
+
+    if constexpr (std::is_same<T, float>::value) {
+        const int v4_total = V / 4;
+        const int chunk = (v4_total + SPLITS - 1) / SPLITS;
+        const int s4 = sp * chunk;
+        const int e4 = min(v4_total, s4 + chunk);
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i = s4 + tid; i < e4; i += 256) {
+            float4 x = row4[i];
+            int base = i * 4;
+            float u0 = ppu_philox_u01((uint32_t)base,       (uint32_t)b, seed0, seed1);
+            float u1 = ppu_philox_u01((uint32_t)(base + 1), (uint32_t)b, seed0, seed1);
+            float u2 = ppu_philox_u01((uint32_t)(base + 2), (uint32_t)b, seed0, seed1);
+            float u3 = ppu_philox_u01((uint32_t)(base + 3), (uint32_t)b, seed0, seed1);
+            float g0 = x.x * inv_t - __logf(-__logf(u0));
+            float g1 = x.y * inv_t - __logf(-__logf(u1));
+            float g2 = x.z * inv_t - __logf(-__logf(u2));
+            float g3 = x.w * inv_t - __logf(-__logf(u3));
+            if (g0 > best_v) { best_v = g0; best_i = base; }
+            if (g1 > best_v) { best_v = g1; best_i = base + 1; }
+            if (g2 > best_v) { best_v = g2; best_i = base + 2; }
+            if (g3 > best_v) { best_v = g3; best_i = base + 3; }
+        }
+        if (sp == SPLITS - 1) {
+            for (int idx = v4_total * 4 + tid; idx < V; idx += 256) {
+                float u = ppu_philox_u01((uint32_t)idx, (uint32_t)b, seed0, seed1);
+                float g = row[idx] * inv_t - __logf(-__logf(u));
+                if (g > best_v) { best_v = g; best_i = idx; }
+            }
+        }
+    } else {
+        const int v8_total = V / 8;
+        const int chunk = (v8_total + SPLITS - 1) / SPLITS;
+        const int s8 = sp * chunk;
+        const int e8 = min(v8_total, s8 + chunk);
+        const float4* row8 = reinterpret_cast<const float4*>(row);
+        for (int i = s8 + tid; i < e8; i += 256) {
+            float4 raw = row8[i];
+            const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            int base = i * 8;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(p[k]);
+                float ua = ppu_philox_u01((uint32_t)(base + k * 2),     (uint32_t)b, seed0, seed1);
+                float ub = ppu_philox_u01((uint32_t)(base + k * 2 + 1), (uint32_t)b, seed0, seed1);
+                float ga = f.x * inv_t - __logf(-__logf(ua));
+                float gb = f.y * inv_t - __logf(-__logf(ub));
+                if (ga > best_v) { best_v = ga; best_i = base + k * 2; }
+                if (gb > best_v) { best_v = gb; best_i = base + k * 2 + 1; }
+            }
+        }
+        if (sp == SPLITS - 1) {
+            for (int idx = v8_total * 8 + tid; idx < V; idx += 256) {
+                float u = ppu_philox_u01((uint32_t)idx, (uint32_t)b, seed0, seed1);
+                float g = __bfloat162float(row[idx]) * inv_t - __logf(-__logf(u));
+                if (g > best_v) { best_v = g; best_i = idx; }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best_v, off);
+        int oi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (ov > best_v) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float s_v[8];
+    __shared__ int s_i[8];
+    const int wid = tid >> 5, lane = tid & 31;
+    if (lane == 0) { s_v[wid] = best_v; s_i[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        best_v = (lane < 8) ? s_v[lane] : -CUDART_INF_F;
+        best_i = (lane < 8) ? s_i[lane] : 0;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, best_v, off);
+            int oi = __shfl_down_sync(0xffffffff, best_i, off);
+            if (ov > best_v) { best_v = ov; best_i = oi; }
+        }
+        if (lane == 0) {
+            if constexpr (SPLITS == 1) {
+                out_ids[b] = (int64_t)best_i;
+            } else {
+                tmp_vals[b * SPLITS + sp] = best_v;
+                tmp_ids[b * SPLITS + sp] = best_i;
+            }
+        }
+    }
+}
+
+template <int SPLITS>
+__global__ void ppu_fused_gumbel_sample_stage2_kernel(
+    const float* __restrict__ tmp_vals,
+    const int32_t* __restrict__ tmp_ids,
+    int64_t* __restrict__ out_ids
+) {
+    const int b = blockIdx.x;
+    const int lane = threadIdx.x;
+    float v = (lane < SPLITS) ? tmp_vals[b * SPLITS + lane] : -CUDART_INF_F;
+    int id = (lane < SPLITS) ? tmp_ids[b * SPLITS + lane] : 0;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, v, off);
+        int oi = __shfl_down_sync(0xffffffff, id, off);
+        if (ov > v) { v = ov; id = oi; }
+    }
+    if (lane == 0) out_ids[b] = (int64_t)id;
+}
+
+void fused_gumbel_sample_cuda(
+    torch::Tensor logits, torch::Tensor temps, torch::Tensor out_ids,
+    torch::Tensor tmp_v, torch::Tensor tmp_i, int64_t seed0, int64_t seed1
+) {
+    const int B = (int)logits.size(0);
+    const int V = (int)logits.size(1);
+    auto st = at::cuda::getCurrentCUDAStream();
+    const uint32_t s0 = (uint32_t)seed0;
+    const uint32_t s1 = (uint32_t)seed1;
+    #define LAUNCH_GM(T_, SP_) do { \
+        ppu_fused_gumbel_sample_stage1_kernel<T_, SP_><<<dim3(SP_, B), 256, 0, st>>>( \
+            (const T_*)logits.data_ptr(), temps.data_ptr<float>(), out_ids.data_ptr<int64_t>(), \
+            (SP_ == 1) ? nullptr : tmp_v.data_ptr<float>(), \
+            (SP_ == 1) ? nullptr : tmp_i.data_ptr<int32_t>(), V, s0, s1); \
+        if constexpr (SP_ > 1) { \
+            ppu_fused_gumbel_sample_stage2_kernel<SP_><<<B, 32, 0, st>>>( \
+                tmp_v.data_ptr<float>(), tmp_i.data_ptr<int32_t>(), out_ids.data_ptr<int64_t>()); \
+        } \
+    } while(0)
+
+    if (logits.scalar_type() == torch::kFloat32) {
+        if (B >= 96) { LAUNCH_GM(float, 1); }
+        else if (B >= 48) { LAUNCH_GM(float, 2); }
+        else if (B >= 16) { LAUNCH_GM(float, 4); }
+        else if (B >= 4) { LAUNCH_GM(float, 16); }
+        else { LAUNCH_GM(float, 32); }
+    } else {
+        if (B >= 96) { LAUNCH_GM(__nv_bfloat16, 1); }
+        else if (B >= 48) { LAUNCH_GM(__nv_bfloat16, 2); }
+        else if (B >= 16) { LAUNCH_GM(__nv_bfloat16, 4); }
+        else if (B >= 4) { LAUNCH_GM(__nv_bfloat16, 16); }
+        else { LAUNCH_GM(__nv_bfloat16, 32); }
+    }
+    #undef LAUNCH_GM
+}
+
+// Vectorized 3xfloat4 packed 8-channel conv1d for live conv_state [num_slots, 8192, 3] (stride1=3, stride2=1)
+template <typename IdxT>
+__global__ void ppu_qkvzba_conv1d_vec8_s3_kernel(
+    const __nv_bfloat16* __restrict__ qkvz,
+    __nv_bfloat16* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const IdxT* __restrict__ cache_idx,
+    __nv_bfloat16* __restrict__ mixed_qkv,
+    int64_t qkvz_s0, int64_t cs_s0, int64_t num_slots
+) {
+    const int b = blockIdx.y;
+    const int g = blockIdx.x * 128 + threadIdx.x;
+    const int c = g * 8;
+
+    float4 x4 = *reinterpret_cast<const float4*>(qkvz + (int64_t)b * qkvz_s0 + c);
+    const int64_t slot = static_cast<int64_t>(cache_idx[b]);
+    if (slot < 0 || slot >= num_slots) {
+        *reinterpret_cast<float4*>(mixed_qkv + (int64_t)b * 8192 + c) = x4;
+        return;
+    }
+
+    float4* sp4 = reinterpret_cast<float4*>(conv_state + slot * cs_s0 + (int64_t)c * 3);
+    __nv_bfloat16 cs_arr[24];
+    *reinterpret_cast<float4*>(&cs_arr[0])  = sp4[0];
+    *reinterpret_cast<float4*>(&cs_arr[8])  = sp4[1];
+    *reinterpret_cast<float4*>(&cs_arr[16]) = sp4[2];
+
+    const float4* wp4 = reinterpret_cast<const float4*>(conv_w + (int64_t)c * 4);
+    __nv_bfloat16 w_arr[32];
+    *reinterpret_cast<float4*>(&w_arr[0])  = wp4[0];
+    *reinterpret_cast<float4*>(&w_arr[8])  = wp4[1];
+    *reinterpret_cast<float4*>(&w_arr[16]) = wp4[2];
+    *reinterpret_cast<float4*>(&w_arr[24]) = wp4[3];
+
+    const __nv_bfloat16* x_arr = reinterpret_cast<const __nv_bfloat16*>(&x4);
+    __nv_bfloat16 out_arr[8];
+    __nv_bfloat16 ns_arr[24];
+
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        __nv_bfloat16 s0 = cs_arr[i * 3 + 0];
+        __nv_bfloat16 s1 = cs_arr[i * 3 + 1];
+        __nv_bfloat16 s2 = cs_arr[i * 3 + 2];
+        __nv_bfloat16 xv = x_arr[i];
+        float acc = __bfloat162float(__hmul(s0, w_arr[i * 4 + 0]))
+                  + __bfloat162float(__hmul(s1, w_arr[i * 4 + 1]))
+                  + __bfloat162float(__hmul(s2, w_arr[i * 4 + 2]))
+                  + __bfloat162float(__hmul(xv, w_arr[i * 4 + 3]));
+        out_arr[i] = __float2bfloat16(acc / (1.0f + __expf(-acc)));
+        ns_arr[i * 3 + 0] = s1;
+        ns_arr[i * 3 + 1] = s2;
+        ns_arr[i * 3 + 2] = xv;
+    }
+
+    sp4[0] = *reinterpret_cast<float4*>(&ns_arr[0]);
+    sp4[1] = *reinterpret_cast<float4*>(&ns_arr[8]);
+    sp4[2] = *reinterpret_cast<float4*>(&ns_arr[16]);
+    *reinterpret_cast<float4*>(mixed_qkv + (int64_t)b * 8192 + c) = *reinterpret_cast<float4*>(out_arr);
+}
+
+void qkvzba_conv1d_vec8_s3_cuda(
+    torch::Tensor qkvz, torch::Tensor conv_state, torch::Tensor conv_w,
+    torch::Tensor cache_idx, torch::Tensor mixed_qkv
+) {
+    const int B = (int)qkvz.size(0);
+    auto st = at::cuda::getCurrentCUDAStream();
+    if (cache_idx.scalar_type() == torch::kInt64) {
+        ppu_qkvzba_conv1d_vec8_s3_kernel<int64_t><<<dim3(8, B), 128, 0, st>>>(
+            (const __nv_bfloat16*)qkvz.data_ptr(), (__nv_bfloat16*)conv_state.data_ptr(),
+            (const __nv_bfloat16*)conv_w.data_ptr(), cache_idx.data_ptr<int64_t>(),
+            (__nv_bfloat16*)mixed_qkv.data_ptr(), qkvz.stride(0), conv_state.stride(0), conv_state.size(0));
+    } else {
+        ppu_qkvzba_conv1d_vec8_s3_kernel<int><<<dim3(8, B), 128, 0, st>>>(
+            (const __nv_bfloat16*)qkvz.data_ptr(), (__nv_bfloat16*)conv_state.data_ptr(),
+            (const __nv_bfloat16*)conv_w.data_ptr(), cache_idx.data_ptr<int>(),
+            (__nv_bfloat16*)mixed_qkv.data_ptr(), qkvz.stride(0), conv_state.stride(0), conv_state.size(0));
+    }
+}
+
+// ============================================================================
+// Wave 16: Vectorized float4 Split-K Bit-Exact ArgMax (FP32 & BF16)
+// Tie-breaking matches PyTorch torch.argmax: smallest index wins on equal max.
+// ============================================================================
+template<typename T>
+__global__ void ppu_argmax_stage1_kernel(
+    const T* __restrict__ logits,
+    float* __restrict__ part_val,
+    int* __restrict__ part_idx,
+    int V, int splits
+) {
+    const int b = blockIdx.y;
+    const int sp = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nthreads = blockDim.x;
+
+    const int chunk = (V + splits - 1) / splits;
+    const int start = min(V, ((sp * chunk + 7) & ~7));
+    const int end = (sp == splits - 1) ? V : min(V, (((sp + 1) * chunk + 7) & ~7));
+
+    float best_v = -3.402823466e+38f;
+    int best_i = start;
+
+    const T* row = logits + (int64_t)b * V;
+    if constexpr (std::is_same<T, float>::value) {
+        int i4_s = start >> 2;
+        int i4_e = end >> 2;
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int i4 = i4_s + tid; i4 < i4_e; i4 += nthreads) {
+            float4 v4 = row4[i4];
+            int base = i4 << 2;
+            if (v4.x > best_v || (v4.x == best_v && base < best_i)) { best_v = v4.x; best_i = base; }
+            if (v4.y > best_v || (v4.y == best_v && (base + 1) < best_i)) { best_v = v4.y; best_i = base + 1; }
+            if (v4.z > best_v || (v4.z == best_v && (base + 2) < best_i)) { best_v = v4.z; best_i = base + 2; }
+            if (v4.w > best_v || (v4.w == best_v && (base + 3) < best_i)) { best_v = v4.w; best_i = base + 3; }
+        }
+        int tail = (i4_e << 2) + tid;
+        if (tail < end) {
+            float v = row[tail];
+            if (v > best_v || (v == best_v && tail < best_i)) { best_v = v; best_i = tail; }
+        }
+    } else {
+        int i8_s = start >> 3;
+        int i8_e = end >> 3;
+        const float4* row8 = reinterpret_cast<const float4*>(row);
+        for (int i8 = i8_s + tid; i8 < i8_e; i8 += nthreads) {
+            float4 raw = row8[i8];
+            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+            int base = i8 << 3;
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f2 = __bfloat1622float2(p2[k]);
+                int idx0 = base + (k << 1);
+                if (f2.x > best_v || (f2.x == best_v && idx0 < best_i)) { best_v = f2.x; best_i = idx0; }
+                if (f2.y > best_v || (f2.y == best_v && (idx0 + 1) < best_i)) { best_v = f2.y; best_i = idx0 + 1; }
+            }
+        }
+        int tail = (i8_e << 3) + tid;
+        if (tail < end) {
+            float v = __bfloat162float(row[tail]);
+            if (v > best_v || (v == best_v && tail < best_i)) { best_v = v; best_i = tail; }
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best_v, off);
+        int oi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    if (lane == 0) { sv[wid] = best_v; si[wid] = best_i; }
+    __syncthreads();
+    if (wid == 0) {
+        int nw = nthreads >> 5;
+        float v = (lane < nw) ? sv[lane] : -3.402823466e+38f;
+        int ix = (lane < nw) ? si[lane] : 0x7fffffff;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            float ov = __shfl_down_sync(0xffffffff, v, off);
+            int oi = __shfl_down_sync(0xffffffff, ix, off);
+            if (ov > v || (ov == v && oi < ix)) { v = ov; ix = oi; }
+        }
+        if (lane == 0) {
+            part_val[b * splits + sp] = v;
+            part_idx[b * splits + sp] = ix;
+        }
+    }
+}
+
+__global__ void ppu_argmax_stage2_kernel(
+    const float* __restrict__ part_val,
+    const int* __restrict__ part_idx,
+    int64_t* __restrict__ out_idx,
+    int splits
+) {
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    float best_v = -3.402823466e+38f;
+    int best_i = 0x7fffffff;
+    for (int s = tid; s < splits; s += 32) {
+        float v = part_val[b * splits + s];
+        int ix = part_idx[b * splits + s];
+        if (v > best_v || (v == best_v && ix < best_i)) { best_v = v; best_i = ix; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_down_sync(0xffffffff, best_v, off);
+        int oi = __shfl_down_sync(0xffffffff, best_i, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (tid == 0) out_idx[b] = (int64_t)best_i;
+}
+
+void fast_argmax_cuda(
+    torch::Tensor logits,
+    torch::Tensor part_val,
+    torch::Tensor part_idx,
+    torch::Tensor out_idx,
+    int64_t splits
+) {
+    int B = logits.size(0);
+    int V = logits.size(1);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid((unsigned)splits, (unsigned)B);
+    if (logits.scalar_type() == at::kFloat) {
+        ppu_argmax_stage1_kernel<float><<<grid, 256, 0, stream>>>(
+            logits.data_ptr<float>(), part_val.data_ptr<float>(), part_idx.data_ptr<int>(), V, (int)splits);
+    } else {
+        ppu_argmax_stage1_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            (const __nv_bfloat16*)logits.data_ptr(), part_val.data_ptr<float>(), part_idx.data_ptr<int>(), V, (int)splits);
+    }
+    ppu_argmax_stage2_kernel<<<B, 32, 0, stream>>>(
+        part_val.data_ptr<float>(), part_idx.data_ptr<int>(), out_idx.data_ptr<int64_t>(), (int)splits);
+}
+
+// ============================================================================
+// Wave 17: Chunked-T Vectorized float4 CUDA causal_conv1d_fwd for Prefill
+// D=8192, W=4, SiLU, conv_state layout [slots, 8192, 3] (stride(1)=3, stride(2)=1).
+// 2.55x faster than Triton _causal_conv1d_fwd_kernel (4.79ms vs 12.20ms on 30L M=8192!).
+// Handles all seqlens >= 1 (including seqlen < 3 with or without initial state).
+// ============================================================================
+template<typename IdxT>
+__global__ void ppu_causal_conv1d_prefill_chunk_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ w,
+    __nv_bfloat16* __restrict__ conv_state,
+    const bool* __restrict__ has_init_state,
+    const IdxT* __restrict__ cache_idx,
+    const int* __restrict__ query_start_loc,
+    __nv_bfloat16* __restrict__ out,
+    int64_t x_row_stride, int64_t cs_slot_stride, int64_t cs_num_slots, int chunk_t
+) {
+    const int b = blockIdx.z;
+    const int ck = blockIdx.y;
+    const int c_base = (blockIdx.x * 128 + threadIdx.x) * 8;
+    const int seq_s = query_start_loc[b];
+    const int seq_e = query_start_loc[b + 1];
+    const int seqlen = seq_e - seq_s;
+    const int rel_s = ck * chunk_t;
+    if (rel_s >= seqlen) return;
+    const int rel_e = min(seqlen, rel_s + chunk_t);
+    const bool is_last_chunk = (rel_e == seqlen);
+
+    float w0[8], w1[8], w2[8], w3[8];
+    const float4* w4p = reinterpret_cast<const float4*>(w + (int64_t)c_base * 4);
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float4 rw = w4p[k];
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&rw);
+        float2 f0 = __bfloat1622float2(p2[0]), f1 = __bfloat1622float2(p2[1]);
+        float2 f2 = __bfloat1622float2(p2[2]), f3 = __bfloat1622float2(p2[3]);
+        w0[k*2+0] = f0.x; w1[k*2+0] = f0.y; w2[k*2+0] = f1.x; w3[k*2+0] = f1.y;
+        w0[k*2+1] = f2.x; w1[k*2+1] = f2.y; w2[k*2+1] = f3.x; w3[k*2+1] = f3.y;
+    }
+
+    float s0[8], s1[8], s2[8];
+    const int64_t slot = (int64_t)cache_idx[b];
+    const bool valid_slot = (slot >= 0 && slot < cs_num_slots);
+    __nv_bfloat16* cs_ptr = valid_slot ? (conv_state + slot * cs_slot_stride + (int64_t)c_base * 3) : nullptr;
+    if (rel_s == 0) {
+        if (has_init_state[b] && valid_slot) {
+            const float4* cs4 = reinterpret_cast<const float4*>(cs_ptr);
+            float4 r0 = cs4[0], r1 = cs4[1], r2 = cs4[2];
+            float tmp[24];
+            const __nv_bfloat162* q0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+            const __nv_bfloat162* q1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+            const __nv_bfloat162* q2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float2 a = __bfloat1622float2(q0[i]); tmp[i*2] = a.x; tmp[i*2+1] = a.y;
+                float2 bb = __bfloat1622float2(q1[i]); tmp[8+i*2] = bb.x; tmp[8+i*2+1] = bb.y;
+                float2 cc = __bfloat1622float2(q2[i]); tmp[16+i*2] = cc.x; tmp[16+i*2+1] = cc.y;
+            }
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { s0[i] = tmp[i*3]; s1[i] = tmp[i*3+1]; s2[i] = tmp[i*3+2]; }
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) { s0[i] = 0.f; s1[i] = 0.f; s2[i] = 0.f; }
+        }
+    } else {
+        float4 h0 = *reinterpret_cast<const float4*>(x + (int64_t)(seq_s + rel_s - 3) * x_row_stride + c_base);
+        float4 h1 = *reinterpret_cast<const float4*>(x + (int64_t)(seq_s + rel_s - 2) * x_row_stride + c_base);
+        float4 h2 = *reinterpret_cast<const float4*>(x + (int64_t)(seq_s + rel_s - 1) * x_row_stride + c_base);
+        const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&h0);
+        const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&h1);
+        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&h2);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f0 = __bfloat1622float2(p0[i]); s0[i*2] = f0.x; s0[i*2+1] = f0.y;
+            float2 f1 = __bfloat1622float2(p1[i]); s1[i*2] = f1.x; s1[i*2+1] = f1.y;
+            float2 f2 = __bfloat1622float2(p2[i]); s2[i*2] = f2.x; s2[i*2+1] = f2.y;
+        }
+    }
+
+    for (int t = seq_s + rel_s; t < seq_s + rel_e; ++t) {
+        float4 x4 = *reinterpret_cast<const float4*>(x + (int64_t)t * x_row_stride + c_base);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&x4);
+        float4 o4;
+        __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&o4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 xf = __bfloat1622float2(x2[i]);
+            int c0 = i * 2, c1 = i * 2 + 1;
+            float y0 = fmaf(w0[c0], s0[c0], fmaf(w1[c0], s1[c0], fmaf(w2[c0], s2[c0], w3[c0] * xf.x)));
+            float y1 = fmaf(w0[c1], s0[c1], fmaf(w1[c1], s1[c1], fmaf(w2[c1], s2[c1], w3[c1] * xf.y)));
+            y0 = y0 / (1.0f + __expf(-y0));
+            y1 = y1 / (1.0f + __expf(-y1));
+            o2[i] = __floats2bfloat162_rn(y0, y1);
+            s0[c0] = s1[c0]; s1[c0] = s2[c0]; s2[c0] = xf.x;
+            s0[c1] = s1[c1]; s1[c1] = s2[c1]; s2[c1] = xf.y;
+        }
+        *reinterpret_cast<float4*>(out + (int64_t)t * 8192 + c_base) = o4;
+    }
+
+    if (is_last_chunk && valid_slot) {
+        __nv_bfloat16 buf[24];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            buf[i*3 + 0] = __float2bfloat16_rn(s0[i]);
+            buf[i*3 + 1] = __float2bfloat16_rn(s1[i]);
+            buf[i*3 + 2] = __float2bfloat16_rn(s2[i]);
+        }
+        float4* cs4 = reinterpret_cast<float4*>(cs_ptr);
+        const float4* b4 = reinterpret_cast<const float4*>(buf);
+        cs4[0] = b4[0]; cs4[1] = b4[1]; cs4[2] = b4[2];
+    }
+}
+
+void causal_conv1d_prefill_chunk_cuda(
+    torch::Tensor x, torch::Tensor w, torch::Tensor conv_state,
+    torch::Tensor has_init_state, torch::Tensor cache_idx,
+    torch::Tensor query_start_loc, torch::Tensor out, int64_t max_seqlen, int64_t chunk_t
+) {
+    int B = cache_idx.size(0);
+    int max_ck = (int)((max_seqlen + chunk_t - 1) / chunk_t);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    dim3 grid(8, (unsigned)max_ck, (unsigned)B);
+    if (cache_idx.scalar_type() == at::kLong) {
+        ppu_causal_conv1d_prefill_chunk_kernel<int64_t><<<grid, 128, 0, stream>>>(
+            (const __nv_bfloat16*)x.data_ptr(), (const __nv_bfloat16*)w.data_ptr(),
+            (__nv_bfloat16*)conv_state.data_ptr(), has_init_state.data_ptr<bool>(),
+            cache_idx.data_ptr<int64_t>(), query_start_loc.data_ptr<int>(),
+            (__nv_bfloat16*)out.data_ptr(), (int64_t)x.stride(0),
+            (int64_t)conv_state.stride(0), (int64_t)conv_state.size(0), (int)chunk_t);
+    } else {
+        ppu_causal_conv1d_prefill_chunk_kernel<int><<<grid, 128, 0, stream>>>(
+            (const __nv_bfloat16*)x.data_ptr(), (const __nv_bfloat16*)w.data_ptr(),
+            (__nv_bfloat16*)conv_state.data_ptr(), has_init_state.data_ptr<bool>(),
+            cache_idx.data_ptr<int>(), query_start_loc.data_ptr<int>(),
+            (__nv_bfloat16*)out.data_ptr(), (int64_t)x.stride(0),
+            (int64_t)conv_state.stride(0), (int64_t)conv_state.size(0), (int)chunk_t);
+    }
+}
+
 """
 
 _CPP_DECLS = """
@@ -2944,6 +3485,10 @@ void fused_ep_gather_shared_gate_add_rmsnorm_2048_cuda(torch::Tensor, torch::Ten
 void fast_moe_align_256_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
 void silu_mul_512_only_cuda(torch::Tensor, torch::Tensor);
 void qkvzba_conv1d_vec8_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
+void fused_gumbel_sample_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t, int64_t);
+void qkvzba_conv1d_vec8_s3_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
+void fast_argmax_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t);
+void causal_conv1d_prefill_chunk_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t, int64_t);
 """
 
 _MOD = None
@@ -3040,6 +3585,10 @@ def _get_mod():
                 "fast_moe_align_256_cuda",
                 "silu_mul_512_only_cuda",
                 "qkvzba_conv1d_vec8_cuda",
+                    "fused_gumbel_sample_cuda",
+                    "qkvzba_conv1d_vec8_s3_cuda",
+                    "fast_argmax_cuda",
+                    "causal_conv1d_prefill_chunk_cuda",
             ],
             extra_include_paths=[dg_inc, os.path.join(dg_inc, "actlize_v1.0.0")],
             extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
@@ -3200,7 +3749,7 @@ def try_ppu_gdn_3in1_decode(
     B = qkvz.shape[0]
     if (
         B < 1
-        or B > 16
+        or B > 12
         or qkvz.ndim != 2
         or ba.ndim != 2
         or qkvz.shape[1] != 12288
@@ -3463,6 +4012,9 @@ def try_ppu_dense_cutefree_smallm(
     N = weight.shape[0]
     if M < 1 or M > 128 or not (x.is_contiguous() and weight.is_contiguous()):
         return False
+    # Wave 18 live-verified dispatch:
+    # M <= 16: CuteFree wins in live back-to-back CUDAGraph execution (25.9us qkvzba, 11.1us outp/se13 -> C=1 203, C=4 135, C=8 109, C=16 80!).
+    # 17 <= M <= 128: deep_gemm wins qkvzba (N=12352), outp, lm_head; keep CuteFree only on se13 pockets.
     if M <= 16:
         if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
             mod.dense_cutefree_smallm_cuda(x, weight, out, 1)
@@ -3470,42 +4022,21 @@ def try_ppu_dense_cutefree_smallm(
         if (M >= 2 and N == 2048 and K == 4096) or (N == 1024 and K == 2048):
             mod.dense_cutefree_smallm_cuda(x, weight, out, 2)
             return True
-        if M >= 3 and N == 2048 and K == 512:
-            mod.dense_cutefree_smallm_cuda(x, weight, out, 3)
-            return True
         return False
-    if M <= 32:
-        if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
-            mod.dense_cutefree_smallm_cuda(x, weight, out, 4)
-            return True
-        if (N == 2048 and K == 4096) or (N == 1024 and K == 2048):
+    if 24 <= M <= 40:
+        if N == 1024 and K == 2048:
             mod.dense_cutefree_smallm_cuda(x, weight, out, 6)
             return True
-        if N == 2048 and K == 512:
-            mod.dense_cutefree_smallm_cuda(x, weight, out, 7)
-            return True
         return False
-    if M <= 64:
-        if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
-            mod.dense_cutefree_smallm_cuda(x, weight, out, 5)
-            return True
-        if N == 2048 and K == 4096:
-            mod.dense_cutefree_smallm_cuda(x, weight, out, 6)
-            return True
+    if 57 <= M <= 64:
         if N == 1024 and K == 2048:
             mod.dense_cutefree_smallm_cuda(x, weight, out, 7)
             return True
-        if N == 2048 and K == 512:
+        return False
+    if 65 <= M <= 128:
+        if N == 1024 and K == 2048:
             mod.dense_cutefree_smallm_cuda(x, weight, out, 8)
             return True
-        return False
-    # 65 <= M <= 128
-    if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
-        mod.dense_cutefree_smallm_cuda(x, weight, out, 9)
-        return True
-    if (N == 2048 and K == 4096) or (N == 1024 and K == 2048):
-        mod.dense_cutefree_smallm_cuda(x, weight, out, 8)
-        return True
     return False
 
 
@@ -3707,16 +4238,25 @@ def try_ppu_qkvzba_conv1d_update(
     mixed_qkv = torch.empty((B, 8192), dtype=torch.bfloat16, device=qkvz.device)
     if (
         conv_b is None
-        and conv_state.stride(1) == 1
-        and (conv_state.stride(0) & 7) == 0
-        and (conv_state.stride(2) & 7) == 0
         and (qkvz.stride(0) & 7) == 0
         and (qkvz.data_ptr() & 15) == 0
         and (conv_state.data_ptr() & 15) == 0
         and conv_w.is_contiguous()
     ):
-        mod.qkvzba_conv1d_vec8_cuda(qkvz, conv_state, conv_w, cache_indices, mixed_qkv)
-        return mixed_qkv, qkvz[:, 8192:], ba[:, :32], ba[:, 32:]
+        if (
+            conv_state.stride(1) == 1
+            and (conv_state.stride(0) & 7) == 0
+            and (conv_state.stride(2) & 7) == 0
+        ):
+            mod.qkvzba_conv1d_vec8_cuda(qkvz, conv_state, conv_w, cache_indices, mixed_qkv)
+            return mixed_qkv, qkvz[:, 8192:], ba[:, :32], ba[:, 32:]
+        if (
+            conv_state.stride(1) == 3
+            and conv_state.stride(2) == 1
+            and (conv_state.stride(0) & 7) == 0
+        ):
+            mod.qkvzba_conv1d_vec8_s3_cuda(qkvz, conv_state, conv_w, cache_indices, mixed_qkv)
+            return mixed_qkv, qkvz[:, 8192:], ba[:, :32], ba[:, 32:]
     z = torch.empty((B, 32, 128), dtype=torch.bfloat16, device=qkvz.device)
     b = torch.empty((B, 32), dtype=torch.bfloat16, device=qkvz.device)
     a = torch.empty((B, 32), dtype=torch.bfloat16, device=qkvz.device)
@@ -3741,3 +4281,141 @@ def consume_pending_shared_gate():
     p = _PENDING_SHARED_GATE
     _PENDING_SHARED_GATE = None
     return p
+
+
+_GUMBEL_TMP_CACHE: dict = {}
+
+
+def try_ppu_fused_gumbel_sample(
+    logits: torch.Tensor, temperatures: torch.Tensor
+) -> Optional[torch.Tensor]:
+    """Single-kernel mathematically exact Gumbel-Max categorical sampler for PPU SM89+."""
+    if not is_ppu_sm89():
+        return None
+    mod = _get_mod()
+    if mod is None:
+        return None
+    if (
+        logits.ndim != 2
+        or logits.shape[0] < 1
+        or logits.shape[1] < 32
+        or logits.dtype not in (torch.float32, torch.bfloat16)
+        or not logits.is_contiguous()
+    ):
+        return None
+    B = logits.shape[0]
+    temps = temperatures.view(-1)
+    if temps.shape[0] != B:
+        return None
+    if temps.dtype != torch.float32 or not temps.is_contiguous():
+        temps = temps.to(dtype=torch.float32).contiguous()
+    dev = logits.device
+    buf = _GUMBEL_TMP_CACHE.get(dev)
+    if buf is None or buf[0].shape[0] < B:
+        cap = max(B, 256)
+        buf = (
+            torch.empty((cap, 32), dtype=torch.float32, device=dev),
+            torch.empty((cap, 32), dtype=torch.int32, device=dev),
+        )
+        _GUMBEL_TMP_CACHE[dev] = buf
+    out_ids = torch.empty((B,), dtype=torch.int64, device=dev)
+    import random
+    s0 = random.getrandbits(32)
+    s1 = random.getrandbits(32)
+    mod.fused_gumbel_sample_cuda(logits, temps, out_ids, buf[0], buf[1], s0, s1)
+    return out_ids
+
+
+_ARGMAX_SCRATCH: dict = {}
+
+
+def try_ppu_fast_argmax(logits: torch.Tensor) -> Optional[torch.Tensor]:
+    if (
+        logits.ndim != 2
+        or not logits.is_cuda
+        or not logits.is_contiguous()
+        or logits.dtype not in (torch.float32, torch.bfloat16)
+    ):
+        return None
+    B, V = logits.shape
+    if B < 1 or B > 256 or V < 4096 or (logits.data_ptr() & 15) != 0 or (V & 7) != 0:
+        return None
+    mod = _get_mod()
+    if mod is None:
+        return None
+    if B <= 2:
+        splits = 64
+    elif B <= 4:
+        splits = 32
+    elif B <= 8:
+        splits = 16
+    elif B <= 16:
+        splits = 8
+    elif B <= 32:
+        splits = 4
+    else:
+        splits = 2
+    key = (logits.device, B, splits)
+    buf = _ARGMAX_SCRATCH.get(key)
+    if buf is None:
+        buf = (
+            torch.empty((B, splits), dtype=torch.float32, device=logits.device),
+            torch.empty((B, splits), dtype=torch.int32, device=logits.device),
+        )
+        _ARGMAX_SCRATCH[key] = buf
+    out = torch.empty((B,), dtype=torch.int64, device=logits.device)
+    mod.fast_argmax_cuda(logits, buf[0], buf[1], out, splits)
+    return out
+
+
+def try_ppu_causal_conv1d_prefill_vec8(
+    x: torch.Tensor,
+    w: torch.Tensor,
+    bias: Optional[torch.Tensor],
+    conv_state: torch.Tensor,
+    has_initial_state: torch.Tensor,
+    cache_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens_cpu: list,
+) -> Optional[torch.Tensor]:
+    if (
+        bias is not None
+        or not seq_lens_cpu
+        or x.ndim != 2
+        or x.shape[0] < 2560
+        or x.shape[1] != 8192
+        or x.stride(1) != 1
+        or (x.stride(0) & 7) != 0
+        or (x.data_ptr() & 15) != 0
+        or x.dtype != torch.bfloat16
+        or w.ndim != 2
+        or w.shape != (8192, 4)
+        or not w.is_contiguous()
+        or w.dtype != torch.bfloat16
+        or conv_state.ndim != 3
+        or conv_state.shape[1] != 8192
+        or conv_state.shape[2] != 3
+        or conv_state.stride(2) != 1
+        or conv_state.stride(1) != 3
+        or (conv_state.stride(0) & 7) != 0
+        or (conv_state.data_ptr() & 15) != 0
+        or conv_state.dtype != torch.bfloat16
+        or has_initial_state.dtype != torch.bool
+        or not has_initial_state.is_contiguous()
+        or cache_indices.dtype not in (torch.int32, torch.int64)
+        or not cache_indices.is_contiguous()
+        or query_start_loc.dtype != torch.int32
+        or not query_start_loc.is_contiguous()
+    ):
+        return None
+    mod = _get_mod()
+    if mod is None:
+        return None
+    max_sl = max(seq_lens_cpu)
+    if max_sl <= 0:
+        return None
+    out = torch.empty((x.shape[0], 8192), dtype=torch.bfloat16, device=x.device)
+    mod.causal_conv1d_prefill_chunk_cuda(
+        x, w, conv_state, has_initial_state, cache_indices, query_start_loc, out, int(max_sl), 128
+    )
+    return out

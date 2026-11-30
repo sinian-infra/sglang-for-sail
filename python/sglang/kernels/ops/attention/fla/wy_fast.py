@@ -150,7 +150,7 @@ def recompute_w_u_fwd(
         BV=BV,
         IS_VARLEN=cu_seqlens is not None,
         num_warps=4,
-        num_stages=3,
+        num_stages=1,
     )
     return w, u
 

@@ -1022,6 +1022,28 @@ class GDNAttnBackend(MambaAttnBackendBase):
         cache_indices: torch.Tensor,
     ) -> torch.Tensor:
         block_table = self.forward_metadata.conv_block_table
+        if (
+            block_table is None
+            and layer.activation == "silu"
+            and layer.bias is None
+            and forward_batch.extend_seq_lens_cpu is not None
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import (
+                try_ppu_causal_conv1d_prefill_vec8,
+            )
+
+            _ppu_conv_out = try_ppu_causal_conv1d_prefill_vec8(
+                mixed_qkv,
+                layer.conv_weights,
+                layer.bias,
+                conv_states,
+                forward_batch.extend_prefix_lens > 0,
+                cache_indices,
+                self.forward_metadata.query_start_loc,
+                forward_batch.extend_seq_lens_cpu,
+            )
+            if _ppu_conv_out is not None:
+                return _ppu_conv_out
         conv_kwargs = {"block_table": block_table} if block_table is not None else {}
         return causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),

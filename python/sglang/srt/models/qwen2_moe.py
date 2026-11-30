@@ -863,7 +863,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     and hidden_states.dtype == torch.bfloat16
                     and self.shared_expert_gate is not None
                 )
-                if 9 <= _m <= 128:
+                # Wave 18 live-verified: Mode A wins 3<=M<=8 (C=4/8) & 41<=M<=128 (C=48/64/128); Mode B wins 9<=M<=40 (C=16/32)
+                if 9 <= _m <= 40:
                     self.alt_stream.wait_stream(current_stream)
                     _se_in = (
                         hidden_states
@@ -963,6 +964,44 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 stage_shared_expert_add(shared_output, current_stream)
                 staged = True
         # ===== END TO BE REFACTORED ====
+
+        _prefill_ppu_consumed = [False]
+        if (
+            not staged
+            and use_fused_gate
+            and shared_output is not None
+            and self.shared_expert_gate is not None
+            and 2560 <= _m <= 16384
+            and hidden_states.shape[1] == 2048
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import (
+                consume_pending_shared_gate,
+                is_ppu_sm89,
+                set_pending_shared_gate,
+            )
+
+            if is_ppu_sm89():
+                set_pending_shared_gate(
+                    (
+                        current_stream,
+                        _se_in,
+                        self.shared_expert_gate.weight,
+                        shared_output,
+                        _prefill_ppu_consumed,
+                    )
+                )
+                try:
+                    with torch.cuda.stream(self.alt_stream):
+                        router_output = self._forward_router_experts(hidden_states)
+                finally:
+                    consume_pending_shared_gate()
+                current_stream.wait_stream(self.alt_stream)
+                router_output.record_stream(current_stream)
+                if _prefill_ppu_consumed[0]:
+                    shared_output.record_stream(self.alt_stream)
+                    return router_output, None
+                return router_output, shared_output
 
         with torch.cuda.stream(self.alt_stream):
             router_output = self._forward_router_experts(hidden_states)

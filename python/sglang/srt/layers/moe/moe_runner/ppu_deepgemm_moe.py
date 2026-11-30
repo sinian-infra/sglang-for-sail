@@ -200,14 +200,14 @@ def _get_ppu_sm89_bf16_g1_config(
             _PPU_SM89_NUM_SMS = 0
     if _PPU_SM89_NUM_SMS != 39 or n_dim < 512 or k_dim < 1024:
         return None
-    if num_tokens <= 11:
+    if num_tokens <= 24:
         return [39, 16, 64, 64, 16, 32, 3]
-    if num_tokens <= 28:
-        return [39, 16, 128, 64, 16, 64, 2]
-    if num_tokens <= 40:
+    if num_tokens <= 56:
         return [39, 16, 32, 64, 16, 16, 3]
+    if num_tokens <= 95:
+        return [39, 16, 64, 64, 16, 32, 3]
     if num_tokens <= 128:
-        return [39, 16, 64, 64, 16, 32, 2]
+        return [39, 32, 128, 64, 32, 64, 2]
     if 512 <= num_tokens <= 2048:
         return [39, 64, 128, 64, 32, 64, 3]
     return None
@@ -1278,7 +1278,7 @@ def deep_moe_impl_fused(
                     _aligned_blks,
                     _g1_cfg_list,
                 )
-                _ppu_g2_fused_meta = (_eids_cs, _aligned_blks)
+                _ppu_g2_fused_meta = (_eids_cs, _aligned_blks, int(_bf16_g1_cfg[1]))
             else:
                 m_rows, inv_perm, expert_ids = grouped_gemm_nt_bf16bf16bf16_fused(
                     hidden_states, w1, out1, topk_ids, _bf16_g1_cfg
@@ -1447,19 +1447,19 @@ def deep_moe_impl_fused(
                     try_ppu_silu_mul_and_g2_sids_512,
                 )
 
-                _eids_cs, _aligned_blks = _ppu_g2_fused_meta
+                _eids_cs, _aligned_blks, _g1_bm = _ppu_g2_fused_meta
                 out2 = torch.empty(
                     (num_tokens_padded, N // 2),
                     device=hidden_states.device,
                     dtype=torch.bfloat16,
                 )
                 _g2_sids_buf = torch.empty(
-                    (_eids_cs.shape[0] * 16,),
+                    (_eids_cs.shape[0] * _g1_bm,),
                     device=hidden_states.device,
                     dtype=torch.int32,
                 )
                 if try_ppu_silu_mul_and_g2_sids_512(
-                    out1, out2, _eids_cs, _aligned_blks, _g2_sids_buf, 16
+                    out1, out2, _eids_cs, _aligned_blks, _g2_sids_buf, _g1_bm
                 ):
                     _ppu_g2_sids = _g2_sids_buf
                     _bf16_g2_rows, _bf16_g2_cfg = num_tokens_padded, None
@@ -1546,12 +1546,13 @@ def deep_moe_impl_fused(
     else:
         _ppu_g2_sids_val = locals().get("_ppu_g2_sids", None)
         if _ppu_g2_sids_val is not None and _ppu_g2_fused_meta is not None:
-            _eids_cs, _aligned_blks = _ppu_g2_fused_meta
-            _g2_fused_cfg = (
-                (39, 16, 128, 64, 16, 64, 2)
-                if (num_tokens <= 4 or num_tokens >= 24)
-                else (39, 16, 64, 64, 16, 32, 2)
-            )
+            _eids_cs, _aligned_blks, _g1_bm = _ppu_g2_fused_meta
+            if _g1_bm == 32:
+                _g2_fused_cfg = (39, 32, 64, 64, 32, 32, 2)
+            elif (25 <= num_tokens <= 40) or (57 <= num_tokens <= 95):
+                _g2_fused_cfg = (39, 16, 128, 64, 16, 64, 2)
+            else:
+                _g2_fused_cfg = (39, 16, 64, 64, 16, 32, 2)
             deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused(
                 a,
                 w2,
