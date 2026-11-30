@@ -172,21 +172,19 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
         m = x.numel() // x.shape[-1]
         if m > 128:
             if m >= 1024 and (
-                (n in (12288, 9216) and k == 2048)
+                (n in (12288, 12352, 9216) and k == 2048)
                 or (n == 2048 and k in (4096, 512))
                 or (m >= 2048 and n == 1024 and k == 2048)
             ):
                 return True
             return False
-        if 24 <= m <= 128 and 10240 <= n < 65536 and k <= 2048:
-            return False
-        if m >= 96 and 8192 <= n < 65536 and k <= 2048:
-            return False
         if m == 1 and n <= 2048 and k <= 2048:
             return False
         if m <= 4 and n < 64:
             return False
-        if 48 <= m <= 128 and ((n <= 256 and k <= 2048) or k <= 512):
+        if 48 <= m <= 128 and n <= 256 and k <= 2048:
+            return False
+        if 65 <= m <= 128 and k <= 512:
             return False
     return True
 
@@ -222,7 +220,7 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
             dtype=torch.bfloat16,
             device=x.device,
         )
-    if 1 <= m <= 16 and weight.shape[0] >= 100000 and x_shapes[-1] == 2048:
+    if 1 <= m <= 128 and weight.shape[0] >= 100000 and x_shapes[-1] == 2048:
         from sglang.kernels.ops.ppu_decode_kernels import try_ppu_lm_head_cutefree
 
         _out_lm = torch.empty(
@@ -231,7 +229,7 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         if try_ppu_lm_head_cutefree(x.view(m, x_shapes[-1]), weight, _out_lm):
             _PPU_BF16_DENSE_STATS["hit"] += 1
             return _out_lm.view(*x_shapes[:-1], weight.shape[0])
-    if 1 <= m <= 16:
+    if 1 <= m <= 128:
         from sglang.kernels.ops.ppu_decode_kernels import try_ppu_dense_cutefree_smallm
 
         _out_cf = torch.empty(

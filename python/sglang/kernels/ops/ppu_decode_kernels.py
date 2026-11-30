@@ -1818,21 +1818,31 @@ void moe9_bf16_cuda(
             topk_ids.data_ptr<int>(), topk_weights.data_ptr<float>(),
             (__nv_bfloat16*)out.data_ptr(), (float)scale);
     } else if (M == 3) {
-        ppu_moe9_g1_fast_kernel<3, 2, 4, 4><<<dim3(64, 25), 128, 0, stream>>>(
-            (const __nv_bfloat16*)x.data_ptr(), (const __nv_bfloat16*)w1.data_ptr(),
-            (const __nv_bfloat16*)se_w1.data_ptr(), (const __nv_bfloat16*)se_gw.data_ptr(),
-            topk_ids.data_ptr<int>(), (__nv_bfloat16*)mid9.data_ptr(), seg.data_ptr<float>());
+        static bool attr_g1_3 = false;
+        if (!attr_g1_3) {
+            cudaFuncSetAttribute(ppu_aiu_moe9_g1_silu_kernel<3>, cudaFuncAttributeMaxDynamicSharedMemorySize, K_t_g1::SharedStorageSize);
+            attr_g1_3 = true;
+        }
+        ppu_aiu_moe9_g1_silu_kernel<3><<<dim3(16, 25), K_t_g1::kThreads, K_t_g1::SharedStorageSize, stream>>>(
+            (const cutlass::bfloat16_t*)x.data_ptr(), (const cutlass::bfloat16_t*)w1.data_ptr(),
+            (const cutlass::bfloat16_t*)se_w1.data_ptr(), (const __nv_bfloat16*)se_gw.data_ptr(),
+            topk_ids.data_ptr<int>(), (cutlass::bfloat16_t*)mid9.data_ptr(), seg.data_ptr<float>());
         ppu_moe9_g2_512_kernel<8><<<dim3(H/8, 3), dim3(32, 9), 0, stream>>>(
             (const __nv_bfloat16*)mid9.data_ptr(), (const __nv_bfloat16*)w2.data_ptr(),
             (const __nv_bfloat16*)se_w2.data_ptr(), seg.data_ptr<float>(),
             topk_ids.data_ptr<int>(), topk_weights.data_ptr<float>(),
             (__nv_bfloat16*)out.data_ptr(), (float)scale, I, H);
     } else {
-        ppu_moe9_g1_fast_kernel<4, 2, 4, 4><<<dim3(64, 33), 128, 0, stream>>>(
-            (const __nv_bfloat16*)x.data_ptr(), (const __nv_bfloat16*)w1.data_ptr(),
-            (const __nv_bfloat16*)se_w1.data_ptr(), (const __nv_bfloat16*)se_gw.data_ptr(),
-            topk_ids.data_ptr<int>(), (__nv_bfloat16*)mid9.data_ptr(), seg.data_ptr<float>());
-        ppu_moe9_g2_512_kernel<4><<<dim3(H/4, 4), dim3(32, 9), 0, stream>>>(
+        static bool attr_g1_4 = false;
+        if (!attr_g1_4) {
+            cudaFuncSetAttribute(ppu_aiu_moe9_g1_silu_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, K_t_g1::SharedStorageSize);
+            attr_g1_4 = true;
+        }
+        ppu_aiu_moe9_g1_silu_kernel<4><<<dim3(16, 33), K_t_g1::kThreads, K_t_g1::SharedStorageSize, stream>>>(
+            (const cutlass::bfloat16_t*)x.data_ptr(), (const cutlass::bfloat16_t*)w1.data_ptr(),
+            (const cutlass::bfloat16_t*)se_w1.data_ptr(), (const __nv_bfloat16*)se_gw.data_ptr(),
+            topk_ids.data_ptr<int>(), (cutlass::bfloat16_t*)mid9.data_ptr(), seg.data_ptr<float>());
+        ppu_moe9_g2_512_kernel<8><<<dim3(H/8, 4), dim3(32, 9), 0, stream>>>(
             (const __nv_bfloat16*)mid9.data_ptr(), (const __nv_bfloat16*)w2.data_ptr(),
             (const __nv_bfloat16*)se_w2.data_ptr(), seg.data_ptr<float>(),
             topk_ids.data_ptr<int>(), topk_weights.data_ptr<float>(),
@@ -2592,6 +2602,277 @@ void ppu_dense_cf_bn32_bk128_s4_kernel(
     K_t{}(p, smem);
 }
 
+
+// ===========================================================================
+// 11. Wave 12: Fast 1-Block MoE Align (+g2_sids), Pure SiLU512, Vec8 Conv1d, BM32/64 CuteFree
+// ===========================================================================
+__global__ void ppu_fast_moe_align_256_kernel(
+    const int* __restrict__ topk_ids,
+    int* __restrict__ m_rows,
+    int* __restrict__ eids_cs,
+    int* __restrict__ sids,
+    int* __restrict__ g2_sids,
+    int* __restrict__ aligned_blks,
+    int* __restrict__ inv_perm,
+    int M
+) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int wid = tid >> 5;
+    const int total = M * 8;
+
+    __shared__ int s_cnt[256];
+    __shared__ int s_off[256];
+    __shared__ int s_tok_cs[256];
+    __shared__ int s_blk_cs[256];
+    __shared__ int s_warp_tok[8];
+    __shared__ int s_warp_blk[8];
+
+    s_cnt[tid] = 0;
+    s_off[tid] = 0;
+    __syncthreads();
+
+    for (int i = tid; i < total; i += 256) {
+        int eid = topk_ids[i];
+        if ((unsigned)eid < 256U) atomicAdd(&s_cnt[eid], 1);
+    }
+    __syncthreads();
+
+    int c = s_cnt[tid];
+    m_rows[tid] = c;
+    int nb = (c + 15) >> 4;
+
+    int tc = c, bc = nb;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        int t_up = __shfl_up_sync(0xffffffff, tc, off);
+        int b_up = __shfl_up_sync(0xffffffff, bc, off);
+        if (lane >= off) { tc += t_up; bc += b_up; }
+    }
+    if (lane == 31) {
+        s_warp_tok[wid] = tc;
+        s_warp_blk[wid] = bc;
+    }
+    __syncthreads();
+
+    if (wid == 0) {
+        int wt = (lane < 8) ? s_warp_tok[lane] : 0;
+        int wb = (lane < 8) ? s_warp_blk[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            int tu = __shfl_up_sync(0xffffffff, wt, off);
+            int bu = __shfl_up_sync(0xffffffff, wb, off);
+            if (lane >= off) { wt += tu; wb += bu; }
+        }
+        if (lane < 8) {
+            s_warp_tok[lane] = wt;
+            s_warp_blk[lane] = wb;
+        }
+    }
+    __syncthreads();
+
+    int wt_prev = (wid > 0) ? s_warp_tok[wid - 1] : 0;
+    int wb_prev = (wid > 0) ? s_warp_blk[wid - 1] : 0;
+    int tok_cs = wt_prev + tc - c;
+    int blk_cs = wb_prev + bc - nb;
+    s_tok_cs[tid] = tok_cs;
+    s_blk_cs[tid] = blk_cs;
+    if (tid == 255) {
+        aligned_blks[0] = blk_cs + nb;
+    }
+
+    if (c > 0) {
+        uint4* ecs4 = reinterpret_cast<uint4*>(eids_cs);
+        uint4 info = make_uint4((unsigned)tid, (unsigned)c, (unsigned)blk_cs, (unsigned)tok_cs);
+        for (int b = 0; b < nb; ++b) {
+            int gblk = blk_cs + b;
+            ecs4[gblk] = info;
+            int base_in_e = b * 16;
+            int rem = c - base_in_e;
+            int valid = (rem > 16) ? 16 : rem;
+            for (int j = valid; j < 16; ++j) {
+                sids[gblk * 16 + j] = M;
+            }
+            int* g2p = g2_sids + gblk * 16;
+            for (int j = 0; j < 16; ++j) {
+                g2p[j] = (j < valid) ? (tok_cs + base_in_e + j) : total;
+            }
+        }
+    }
+    __syncthreads();
+
+    for (int i = tid; i < total; i += 256) {
+        int eid = topk_ids[i];
+        if ((unsigned)eid < 256U) {
+            int pos = atomicAdd(&s_off[eid], 1);
+            inv_perm[i] = s_tok_cs[eid] + pos;
+            int gblk = s_blk_cs[eid] + (pos >> 4);
+            sids[gblk * 16 + (pos & 15)] = i >> 3;
+        } else {
+            inv_perm[i] = -1;
+        }
+    }
+}
+
+void fast_moe_align_256_cuda(
+    torch::Tensor topk_ids, torch::Tensor m_rows, torch::Tensor eids_cs,
+    torch::Tensor sids, torch::Tensor g2_sids, torch::Tensor aligned_blks,
+    torch::Tensor inv_perm
+) {
+    int M = (int)topk_ids.size(0);
+    ppu_fast_moe_align_256_kernel<<<1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        topk_ids.data_ptr<int>(), m_rows.data_ptr<int>(), eids_cs.data_ptr<int>(),
+        sids.data_ptr<int>(), g2_sids.data_ptr<int>(), aligned_blks.data_ptr<int>(),
+        inv_perm.data_ptr<int>(), M);
+}
+
+__global__ void ppu_silu_mul_512_only_kernel(
+    const __nv_bfloat16* __restrict__ in1,
+    __nv_bfloat16* __restrict__ out2
+) {
+    const int bid = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float4* g_ptr = reinterpret_cast<const float4*>(in1 + (int64_t)bid * 1024);
+    const float4* u_ptr = g_ptr + 64;
+    float4 g4 = g_ptr[tid];
+    float4 u4 = u_ptr[tid];
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&g4);
+    const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&u4);
+    float4 o4;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&o4);
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 gf = __bfloat1622float2(g2[j]);
+        float2 uf = __bfloat1622float2(u2[j]);
+        float r0 = (gf.x / (1.0f + __expf(-gf.x))) * uf.x;
+        float r1 = (gf.y / (1.0f + __expf(-gf.y))) * uf.y;
+        o2[j] = __floats2bfloat162_rn(r0, r1);
+    }
+    reinterpret_cast<float4*>(out2 + (int64_t)bid * 512)[tid] = o4;
+}
+
+void silu_mul_512_only_cuda(torch::Tensor in1, torch::Tensor out2) {
+    int nr = (int)in1.size(0);
+    ppu_silu_mul_512_only_kernel<<<nr, 64, 0, at::cuda::getCurrentCUDAStream()>>>(
+        (const __nv_bfloat16*)in1.data_ptr(), (__nv_bfloat16*)out2.data_ptr());
+}
+
+template <typename IdxT>
+__global__ void ppu_qkvzba_conv1d_vec8_kernel(
+    const __nv_bfloat16* __restrict__ qkvz,
+    __nv_bfloat16* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const IdxT* __restrict__ cache_idx,
+    __nv_bfloat16* __restrict__ mixed_qkv,
+    int64_t qkvz_s0, int64_t cs_s0, int64_t cs_s2, int64_t num_slots
+) {
+    const int b = blockIdx.y;
+    const int c = (blockIdx.x * 128 + threadIdx.x) * 8;
+    const int64_t slot = static_cast<int64_t>(cache_idx[b]);
+
+    const float4 x4 = *reinterpret_cast<const float4*>(qkvz + (int64_t)b * qkvz_s0 + c);
+    if (slot < 0 || slot >= num_slots) {
+        *reinterpret_cast<float4*>(mixed_qkv + (int64_t)b * 8192 + c) = x4;
+        return;
+    }
+    __nv_bfloat16* sbase = conv_state + slot * cs_s0 + c;
+    const float4 s0_4 = *reinterpret_cast<const float4*>(sbase);
+    const float4 s1_4 = *reinterpret_cast<const float4*>(sbase + cs_s2);
+    const float4 s2_4 = *reinterpret_cast<const float4*>(sbase + 2 * cs_s2);
+
+    *reinterpret_cast<float4*>(sbase) = s1_4;
+    *reinterpret_cast<float4*>(sbase + cs_s2) = s2_4;
+    *reinterpret_cast<float4*>(sbase + 2 * cs_s2) = x4;
+
+    const __nv_bfloat16* x_b = reinterpret_cast<const __nv_bfloat16*>(&x4);
+    const __nv_bfloat16* s0_b = reinterpret_cast<const __nv_bfloat16*>(&s0_4);
+    const __nv_bfloat16* s1_b = reinterpret_cast<const __nv_bfloat16*>(&s1_4);
+    const __nv_bfloat16* s2_b = reinterpret_cast<const __nv_bfloat16*>(&s2_4);
+    float4 o4;
+    __nv_bfloat16* o_b = reinterpret_cast<__nv_bfloat16*>(&o4);
+
+    const uint64_t* w64 = reinterpret_cast<const uint64_t*>(conv_w + (int64_t)c * 4);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        uint64_t wr = w64[i];
+        const __nv_bfloat16* w4 = reinterpret_cast<const __nv_bfloat16*>(&wr);
+        float acc = __bfloat162float(__hmul(s0_b[i], w4[0]))
+                  + __bfloat162float(__hmul(s1_b[i], w4[1]))
+                  + __bfloat162float(__hmul(s2_b[i], w4[2]))
+                  + __bfloat162float(__hmul(x_b[i],  w4[3]));
+        o_b[i] = __float2bfloat16(acc / (1.0f + __expf(-acc)));
+    }
+    *reinterpret_cast<float4*>(mixed_qkv + (int64_t)b * 8192 + c) = o4;
+}
+
+void qkvzba_conv1d_vec8_cuda(
+    torch::Tensor qkvz, torch::Tensor cs, torch::Tensor cw,
+    torch::Tensor ci, torch::Tensor mq
+) {
+    int B = (int)qkvz.size(0);
+    auto s = at::cuda::getCurrentCUDAStream();
+    if (ci.scalar_type() == torch::kInt64) {
+        ppu_qkvzba_conv1d_vec8_kernel<int64_t><<<dim3(8, B), 128, 0, s>>>(
+            (const __nv_bfloat16*)qkvz.data_ptr(), (__nv_bfloat16*)cs.data_ptr(),
+            (const __nv_bfloat16*)cw.data_ptr(), ci.data_ptr<int64_t>(), (__nv_bfloat16*)mq.data_ptr(),
+            qkvz.stride(0), cs.stride(0), cs.stride(2), cs.size(0));
+    } else {
+        ppu_qkvzba_conv1d_vec8_kernel<int32_t><<<dim3(8, B), 128, 0, s>>>(
+            (const __nv_bfloat16*)qkvz.data_ptr(), (__nv_bfloat16*)cs.data_ptr(),
+            (const __nv_bfloat16*)cw.data_ptr(), ci.data_ptr<int32_t>(), (__nv_bfloat16*)mq.data_ptr(),
+            qkvz.stride(0), cs.stride(0), cs.stride(2), cs.size(0));
+    }
+}
+
+template <int BM, int BN, int BK, int WM, int WN, int WK, int STAGES>
+__global__ __launch_bounds__((BM/WM)*(BN/WN)*(BK/WK)*32, 1)
+void ppu_dense_cf_gen_kernel(
+    const cutlass::bfloat16_t* A, const cutlass::bfloat16_t* B, cutlass::bfloat16_t* D,
+    int M, int N, int K
+) {
+    using K_t = deep_gemm::BF16GemmCuteFreeKernel<
+        BM, BN, BK, WM, WN, WK, STAGES, true, false, true, true,
+        std::integral_constant<deep_gemm::GemmType, deep_gemm::GemmType::Normal>,
+        cutlass::bfloat16_t, 1, true>;
+    using Mainloop = typename K_t::Mainloop;
+    using WarpKReduce = typename K_t::WarpKReduce;
+    using EpBF16 = deep_gemm::epilogue::Epilogue<cutlass::bfloat16_t, deep_gemm::mma::Bf16MmaAtom::CLayout, WM, WN, true, true>;
+    extern __shared__ __align__(128) char smem[];
+    int num_n = N / BN;
+    int m_off = (blockIdx.x / num_n) * BM;
+    int n_off = (blockIdx.x % num_n) * BN;
+    const int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x / 32, 0);
+    const int lane = threadIdx.x % 32;
+    const int warp_mn = warp_id % K_t::kWarpsMN;
+    const int warp_k = warp_id / K_t::kWarpsMN;
+    const int warp_row = warp_mn / K_t::kWarpsN;
+    const int warp_col = warp_mn % K_t::kWarpsN;
+    typename Mainloop::Params ml_params{A, B, M, N, K, K, K};
+    float accum[K_t::kMmasPerWarpM][K_t::kMmasPerWarpN][K_t::kAccumPerThread] = {};
+    Mainloop::run(ml_params, smem, warp_id, warp_row, warp_col, warp_k, m_off, n_off, accum);
+    WarpKReduce::run(accum, reinterpret_cast<float*>(smem), warp_mn, warp_k, lane);
+    if (warp_k == 0) {
+        EpBF16::store(m_off, n_off, warp_row, warp_col, lane, D, N, M, N, accum);
+    }
+}
+
+template <int BM, int BN, int BK, int WM, int WN, int WK, int STAGES>
+static void launch_cf_gen(torch::Tensor A, torch::Tensor B, torch::Tensor D) {
+    using K_t = deep_gemm::BF16GemmCuteFreeKernel<
+        BM, BN, BK, WM, WN, WK, STAGES, true, false, true, true,
+        std::integral_constant<deep_gemm::GemmType, deep_gemm::GemmType::Normal>,
+        cutlass::bfloat16_t, 1, true>;
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute(ppu_dense_cf_gen_kernel<BM,BN,BK,WM,WN,WK,STAGES>, cudaFuncAttributeMaxDynamicSharedMemorySize, K_t::SharedStorageSize);
+        attr = true;
+    }
+    int M = (int)A.size(0), N = (int)B.size(0), K = (int)A.size(1);
+    int grid = ((M + BM - 1) / BM) * (N / BN);
+    ppu_dense_cf_gen_kernel<BM,BN,BK,WM,WN,WK,STAGES><<<grid, K_t::kThreads, K_t::SharedStorageSize, at::cuda::getCurrentCUDAStream()>>>(
+        (const cutlass::bfloat16_t*)A.data_ptr(), (const cutlass::bfloat16_t*)B.data_ptr(), (cutlass::bfloat16_t*)D.data_ptr(), M, N, K);
+}
+
 void dense_cutefree_smallm_cuda(torch::Tensor A, torch::Tensor B, torch::Tensor D, int64_t mode) {
     int M = (int)A.size(0), N = (int)B.size(0), K = (int)A.size(1);
     auto s = at::cuda::getCurrentCUDAStream();
@@ -2621,6 +2902,20 @@ void dense_cutefree_smallm_cuda(torch::Tensor A, torch::Tensor B, torch::Tensor 
         int grid = ((M + 15) / 16) * (N / 32);
         ppu_dense_cf_bn32_bk128_s4_kernel<<<grid, K_t::kThreads, K_t::SharedStorageSize, s>>>(
             (const cutlass::bfloat16_t*)A.data_ptr(), (const cutlass::bfloat16_t*)B.data_ptr(), (cutlass::bfloat16_t*)D.data_ptr(), M, N, K);
+    } else if (mode == 4) {
+        launch_cf_gen<32, 64, 64, 32, 32, 64, 3>(A, B, D);
+    } else if (mode == 5) {
+        launch_cf_gen<64, 64, 64, 32, 32, 64, 3>(A, B, D);
+    } else if (mode == 6) {
+        launch_cf_gen<32, 32, 128, 32, 32, 64, 4>(A, B, D);
+    } else if (mode == 7) {
+        launch_cf_gen<32, 64, 128, 32, 32, 64, 3>(A, B, D);
+    } else if (mode == 8) {
+        launch_cf_gen<64, 64, 128, 32, 32, 64, 3>(A, B, D);
+    } else if (mode == 9) {
+        launch_cf_gen<128, 64, 64, 64, 32, 64, 2>(A, B, D);
+    } else if (mode == 10) {
+        launch_cf_gen<128, 128, 64, 64, 64, 64, 2>(A, B, D);
     } else {
         lm_head_cutefree_cuda(A, B, D);
     }
@@ -2646,6 +2941,9 @@ void gdn_2in1_splitv4_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::T
 void dense_cutefree_smallm_cuda(torch::Tensor, torch::Tensor, torch::Tensor, int64_t);
 void moe9_bf16_norm_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, double, double);
 void fused_ep_gather_shared_gate_add_rmsnorm_2048_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, double, double);
+void fast_moe_align_256_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
+void silu_mul_512_only_cuda(torch::Tensor, torch::Tensor);
+void qkvzba_conv1d_vec8_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
 """
 
 _MOD = None
@@ -2739,6 +3037,9 @@ def _get_mod():
                 "dense_cutefree_smallm_cuda",
                 "moe9_bf16_norm_cuda",
                 "fused_ep_gather_shared_gate_add_rmsnorm_2048_cuda",
+                "fast_moe_align_256_cuda",
+                "silu_mul_512_only_cuda",
+                "qkvzba_conv1d_vec8_cuda",
             ],
             extra_include_paths=[dg_inc, os.path.join(dg_inc, "actlize_v1.0.0")],
             extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
@@ -2966,10 +3267,15 @@ def try_ppu_gdn_2in1_decode(
         or norm_w.dtype != torch.bfloat16
         or norm_w.shape != (128,)
         or cache_indices.dtype not in (torch.int32, torch.int64)
-        or not (z.is_contiguous() and a.is_contiguous() and b.is_contiguous())
+        or a.stride(-1) != 1
+        or b.stride(-1) != 1
+        or not (
+            (z.ndim == 2 and z.shape == (B, 4096) and z.stride(1) == 1)
+            or (z.ndim == 3 and z.shape == (B, 32, 128) and z.stride(2) == 1 and z.stride(1) == 128)
+        )
     ):
         return None
-    z2 = z.view(B, 4096)
+    z2 = z if z.ndim == 2 else z.view(B, 4096)
     out = torch.empty((B, 32, 128), dtype=torch.bfloat16, device=mixed_qkv.device)
     if B == 1:
         bufs = _GDN_SV4_BUFFERS.get(mixed_qkv.device)
@@ -3072,15 +3378,78 @@ def try_ppu_lm_head_cutefree(
     if (
         mod is None
         or x.shape[0] < 1
-        or x.shape[0] > 16
+        or x.shape[0] > 128
         or x.shape[1] != 2048
-        or weight.shape[0] % 32 != 0
         or x.dtype != torch.bfloat16
         or weight.dtype != torch.bfloat16
         or not (x.is_contiguous() and weight.is_contiguous())
     ):
         return False
-    mod.lm_head_cutefree_cuda(x, weight, out)
+    M = x.shape[0]
+    N = weight.shape[0]
+    if M <= 16:
+        if N % 32 != 0:
+            return False
+        mod.lm_head_cutefree_cuda(x, weight, out)
+        return True
+    if M <= 32:
+        if N % 64 != 0:
+            return False
+        mod.dense_cutefree_smallm_cuda(x, weight, out, 4)
+        return True
+    if M <= 64:
+        if N % 64 != 0:
+            return False
+        mod.dense_cutefree_smallm_cuda(x, weight, out, 5)
+        return True
+    if N % 128 != 0:
+        return False
+    mod.dense_cutefree_smallm_cuda(x, weight, out, 10)
+    return True
+
+
+def try_ppu_fast_moe_align_256(
+    topk_ids: torch.Tensor, num_experts: int = 256
+):
+    mod = _get_mod()
+    if (
+        mod is None
+        or num_experts != 256
+        or topk_ids.ndim != 2
+        or topk_ids.shape[1] != 8
+        or topk_ids.shape[0] < 1
+        or topk_ids.shape[0] > 16
+        or not topk_ids.is_contiguous()
+    ):
+        return None
+    if topk_ids.dtype != torch.int32:
+        topk_ids = topk_ids.to(torch.int32)
+    M = topk_ids.shape[0]
+    dev = topk_ids.device
+    max_blks = min(M * 8, 256 + (M * 8) // 16)
+    m_rows = torch.empty((256,), dtype=torch.int32, device=dev)
+    eids_cs = torch.empty((max_blks, 4), dtype=torch.int32, device=dev)
+    sids = torch.empty((max_blks, 16), dtype=torch.int32, device=dev)
+    g2_sids = torch.empty((max_blks * 16,), dtype=torch.int32, device=dev)
+    aligned_blks = torch.empty((1,), dtype=torch.int32, device=dev)
+    inv_perm = torch.empty((M * 8,), dtype=torch.int32, device=dev)
+    mod.fast_moe_align_256_cuda(topk_ids, m_rows, eids_cs, sids, g2_sids, aligned_blks, inv_perm)
+    return m_rows, eids_cs, sids, g2_sids, aligned_blks, inv_perm
+
+
+def try_ppu_silu_mul_512_only(in1: torch.Tensor, out2: torch.Tensor) -> bool:
+    mod = _get_mod()
+    if (
+        mod is None
+        or in1.ndim != 2
+        or in1.shape[1] != 1024
+        or out2.shape != (in1.shape[0], 512)
+        or in1.dtype != torch.bfloat16
+        or out2.dtype != torch.bfloat16
+        or not (in1.is_contiguous() and out2.is_contiguous())
+    ):
+        return False
+    mod.silu_mul_512_only_cuda(in1, out2)
     return True
 
 
@@ -3092,19 +3461,50 @@ def try_ppu_dense_cutefree_smallm(
         return False
     M, K = x.shape
     N = weight.shape[0]
-    if M < 1 or M > 16 or not (x.is_contiguous() and weight.is_contiguous()):
+    if M < 1 or M > 128 or not (x.is_contiguous() and weight.is_contiguous()):
         return False
-    # qkvz (12288x2048), qkvz+ba (12352x2048) & aqkv (9216x2048): BN64 BK64 S3 beats dense_gemv & DeepGEMM at M=1..16
+    if M <= 16:
+        if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 1)
+            return True
+        if (M >= 2 and N == 2048 and K == 4096) or (N == 1024 and K == 2048):
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 2)
+            return True
+        if M >= 3 and N == 2048 and K == 512:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 3)
+            return True
+        return False
+    if M <= 32:
+        if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 4)
+            return True
+        if (N == 2048 and K == 4096) or (N == 1024 and K == 2048):
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 6)
+            return True
+        if N == 2048 and K == 512:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 7)
+            return True
+        return False
+    if M <= 64:
+        if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 5)
+            return True
+        if N == 2048 and K == 4096:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 6)
+            return True
+        if N == 1024 and K == 2048:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 7)
+            return True
+        if N == 2048 and K == 512:
+            mod.dense_cutefree_smallm_cuda(x, weight, out, 8)
+            return True
+        return False
+    # 65 <= M <= 128
     if (N == 12288 or N == 12352 or N == 9216) and K == 2048:
-        mod.dense_cutefree_smallm_cuda(x, weight, out, 1)
+        mod.dense_cutefree_smallm_cuda(x, weight, out, 9)
         return True
-    # outp (2048x4096) at M=2..16: BN32 BK128 S4 beats gemv (0.504ms vs 0.575ms) & DeepGEMM
-    if M >= 2 and N == 2048 and K == 4096:
-        mod.dense_cutefree_smallm_cuda(x, weight, out, 2)
-        return True
-    # se2 (2048x512) at M=3..16: BN32 BK128 S3 beats DeepGEMM (-0.047ms)
-    if M >= 3 and N == 2048 and K == 512:
-        mod.dense_cutefree_smallm_cuda(x, weight, out, 3)
+    if (N == 2048 and K == 4096) or (N == 1024 and K == 2048):
+        mod.dense_cutefree_smallm_cuda(x, weight, out, 8)
         return True
     return False
 
@@ -3305,6 +3705,18 @@ def try_ppu_qkvzba_conv1d_update(
         return None
     B = qkvz.shape[0]
     mixed_qkv = torch.empty((B, 8192), dtype=torch.bfloat16, device=qkvz.device)
+    if (
+        conv_b is None
+        and conv_state.stride(1) == 1
+        and (conv_state.stride(0) & 7) == 0
+        and (conv_state.stride(2) & 7) == 0
+        and (qkvz.stride(0) & 7) == 0
+        and (qkvz.data_ptr() & 15) == 0
+        and (conv_state.data_ptr() & 15) == 0
+        and conv_w.is_contiguous()
+    ):
+        mod.qkvzba_conv1d_vec8_cuda(qkvz, conv_state, conv_w, cache_indices, mixed_qkv)
+        return mixed_qkv, qkvz[:, 8192:], ba[:, :32], ba[:, 32:]
     z = torch.empty((B, 32, 128), dtype=torch.bfloat16, device=qkvz.device)
     b = torch.empty((B, 32), dtype=torch.bfloat16, device=qkvz.device)
     a = torch.empty((B, 32), dtype=torch.bfloat16, device=qkvz.device)

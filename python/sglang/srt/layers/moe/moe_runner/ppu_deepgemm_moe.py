@@ -200,12 +200,14 @@ def _get_ppu_sm89_bf16_g1_config(
             _PPU_SM89_NUM_SMS = 0
     if _PPU_SM89_NUM_SMS != 39 or n_dim < 512 or k_dim < 1024:
         return None
-    if num_tokens <= 32:
+    if num_tokens <= 11:
         return [39, 16, 64, 64, 16, 32, 3]
-    if num_tokens <= 64:
+    if num_tokens <= 28:
         return [39, 16, 128, 64, 16, 64, 2]
+    if num_tokens <= 40:
+        return [39, 16, 32, 64, 16, 16, 3]
     if num_tokens <= 128:
-        return [39, 16, 128, 64, 16, 64, 3]
+        return [39, 16, 64, 64, 16, 32, 2]
     if 512 <= num_tokens <= 2048:
         return [39, 64, 128, 64, 32, 64, 3]
     return None
@@ -1547,7 +1549,7 @@ def deep_moe_impl_fused(
             _eids_cs, _aligned_blks = _ppu_g2_fused_meta
             _g2_fused_cfg = (
                 (39, 16, 128, 64, 16, 64, 2)
-                if (num_tokens <= 4 or (24 <= num_tokens <= 40) or num_tokens >= 96)
+                if (num_tokens <= 4 or num_tokens >= 24)
                 else (39, 16, 64, 64, 16, 32, 2)
             )
             deep_gemm_wrapper.grouped_gemm_nt_bf16bf16bf16_fused(
