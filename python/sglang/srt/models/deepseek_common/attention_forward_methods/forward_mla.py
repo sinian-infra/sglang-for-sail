@@ -511,9 +511,11 @@ class DeepseekMLAForwardMixin:
             )
             k_nope = latent_cache[..., : self.kv_lora_rank]
 
-            # Sail/PPU fused dual Q/K RMSNorm + Q FP8 quant for small-batch decode:
+            # Sail/PPU fused dual Q/K RMSNorm + Q FP8 quant for medium-batch decode:
             # replaces q_a_layernorm + kv_a_layernorm + q_b_proj per-token FP8 quant
             # with a single launch while preserving BF16 q_lora for the DSA indexer.
+            # Gated to 16 <= B <= 64: for B < 16 on GLM-5.3 TP8 decode, keeping
+            # q_b_proj quant overlapped on alt_stream under the DSA indexer is faster.
             used_sail_dual_norm_quant = False
             if (
                 _is_sail
@@ -523,7 +525,7 @@ class DeepseekMLAForwardMixin:
                 and not self._use_min_latency_q_b_gemm
                 and q.ndim == 2
                 and k_nope.ndim == 2
-                and 0 < q.shape[0] <= 64
+                and 16 <= q.shape[0] <= 64
                 and q.dtype == k_nope.dtype == torch.bfloat16
                 and q.stride(-1) == 1
                 and k_nope.stride(-1) == 1
