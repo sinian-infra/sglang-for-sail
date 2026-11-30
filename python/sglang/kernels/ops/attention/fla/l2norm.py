@@ -73,6 +73,10 @@ def l2norm_fwd_kernel(
 def l2norm_fwd(
     x: torch.Tensor, eps: float = 1e-6, output_dtype: Optional[torch.dtype] = None
 ):
+    if output_dtype is None or output_dtype == x.dtype:
+        from sglang.kernels.ops.ppu_decode_kernels import consume_ppu_pre_l2normed
+        if consume_ppu_pre_l2normed(x):
+            return x
     x_shape_og = x.shape
     x = x.view(-1, x.shape[-1])
     # allocate output

@@ -982,7 +982,7 @@ void moe_12bit_g1_g2_cuda(
     } else if (M <= 12) {
         launch_g1<16, 8, 1, 128, 1>(A, w1_lo, w1_hi, w1_luts, out2, eids, sids, ab);
         launch_g2<16, 4, 1, 1, 128, 3, 2>(out2, w2_lo, w2_hi, w2_luts, out3, eids, ab);
-    } else if (M <= 48) {
+    } else if (M <= 24) {
         launch_g1<16, 2, 2, 256, 1>(A, w1_lo, w1_hi, w1_luts, out2, eids, sids, ab);
         launch_g2<16, 4, 1, 1, 128, 2, 2>(out2, w2_lo, w2_hi, w2_luts, out3, eids, ab);
     } else {
@@ -1006,10 +1006,14 @@ void lm_head_12bit_aiu_cuda(
     torch::Tensor A, torch::Tensor lo, torch::Tensor hi, torch::Tensor luts, torch::Tensor D
 ) {
     int M = (int)A.size(0);
+    int N = (int)D.size(1);
     if (M <= 16) {
         launch_dense<16, 2, 1, 2, 64, 2, 2>(A, lo, hi, luts, D);
     } else if (M <= 32) {
         launch_dense<32, 4, 1, 1, 128, 2, 2>(A, lo, hi, luts, D);
+    } else if ((N & 127) == 0) {
+        // Wave 25: 8x1_256 (8 warps, WK=1, BK=256) cuts M=64 lm_head 469us -> 432us (-37us)
+        launch_dense<64, 8, 1, 1, 256, 2, 1>(A, lo, hi, luts, D);
     } else {
         launch_dense<64, 4, 1, 1, 128, 2, 2>(A, lo, hi, luts, D);
     }
@@ -1020,9 +1024,11 @@ void dense_qkv_12bit_aiu_cuda(
 ) {
     int M = (int)A.size(0);
     if (M <= 32) {
-        launch_dense<32, 2, 1, 2, 128, 2, 2>(A, lo, hi, luts, D);
+        // Wave 25: 8-warp 4x1_wk2_256 cuts 30L M=32 0.824ms -> 0.769ms (-55us)
+        launch_dense<32, 4, 1, 2, 256, 2, 1>(A, lo, hi, luts, D);
     } else {
-        launch_dense<64, 2, 1, 2, 64, 2, 2>(A, lo, hi, luts, D);
+        // Wave 25: 8-warp 4x1_wk2_128_mb2 cuts 30L M=64 0.983ms -> 0.902ms (-81us)
+        launch_dense<64, 4, 1, 2, 128, 2, 2>(A, lo, hi, luts, D);
     }
 }
 '''
@@ -1165,7 +1171,7 @@ def unpack_moe_w1_for_prefill(w1: torch.Tensor) -> torch.Tensor:
     if not torch.cuda.is_current_stream_capturing():
         free_b, _ = torch.cuda.mem_get_info(w1.device)
         need_b = int(w1.numel()) * 2
-        if free_b - need_b >= int(3.5 * (1024 ** 3)):
+        if free_b - need_b >= int(1.2 * (1024 ** 3)):
             dst = torch.empty(w1.shape, dtype=torch.bfloat16, device=w1.device)
             mod.unpack_moe_w1_inter_to_bf16_cuda(lo, hi, luts, dst)
             _LAZY_W1_CACHE[id(w1)] = dst
@@ -1189,7 +1195,7 @@ def unpack_moe_w2_for_prefill(w2: torch.Tensor) -> torch.Tensor:
     if not torch.cuda.is_current_stream_capturing():
         free_b, _ = torch.cuda.mem_get_info(w2.device)
         need_b = int(w2.numel()) * 2
-        if free_b - need_b >= int(3.5 * (1024 ** 3)):
+        if free_b - need_b >= int(1.2 * (1024 ** 3)):
             dst = torch.empty(w2.shape, dtype=torch.bfloat16, device=w2.device)
             mod.unpack_plain_to_bf16_cuda(lo, hi, luts, dst)
             _LAZY_W1_CACHE[id(w2)] = dst

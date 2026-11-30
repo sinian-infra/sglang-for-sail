@@ -31,7 +31,7 @@ else:
 @triton.autotune(
     configs=[
         triton.Config({"BK": BK}, num_warps=num_warps)
-        for BK in [32, 64]
+        for BK in [32, 64, 128]
         for num_warps in ([1] if _is_sail_kkt() else [1, 2, 4])
     ],
     key=["H", "Hg", "K", "BC"],

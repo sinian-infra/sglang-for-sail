@@ -138,7 +138,7 @@ def _ppu_sm89_decode_num_splits(
         return 32
     if batch_size <= 20:
         return 8
-    if batch_size <= 48:
+    if batch_size <= 36:
         return 4
     if batch_size <= 96:
         return 2

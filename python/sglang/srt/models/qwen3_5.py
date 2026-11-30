@@ -1127,7 +1127,21 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             return self.out_proj(fp8)[0]
 
-        core_attn_out = self.norm(core_attn_out, z)
+        _ppu_normed = None
+        if (
+            self.norm.bias is None
+            and getattr(self.norm, "norm_before_gate", True)
+            and getattr(self.norm, "activation", "swish") in ("swish", "silu")
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import (
+                is_ppu_sm89,
+                try_ppu_rmsnorm_gated_128_prefill,
+            )
+            if is_ppu_sm89():
+                _ppu_normed = try_ppu_rmsnorm_gated_128_prefill(
+                    core_attn_out, z, self.norm.weight, float(self.norm.eps)
+                )
+        core_attn_out = _ppu_normed if _ppu_normed is not None else self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(
             *core_attn_out.shape[:-2],
@@ -1514,6 +1528,50 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
     def forward_prepare_cuda_fused(self, positions, hidden_states):
         """Fused QK GemmaRMSNorm + NeoX RoPE + gate deinterleave."""
         qkv, _ = self.qkv_proj(hidden_states)
+        if (
+            self.attn_output_gate
+            and self.num_heads == 16
+            and self.num_kv_heads == 2
+            and self.head_dim == 256
+            and self.rotary_emb.rotary_dim == 64
+            and positions.ndim in (1, 2)
+        ):
+            from sglang.kernels.ops.ppu_decode_kernels import (
+                is_ppu_sm89,
+                try_ppu_qk_norm_rope_gate_bf16,
+            )
+
+            if is_ppu_sm89():
+                _ax_i32 = None
+                if positions.ndim == 2:
+                    _ax_i32 = getattr(self, "_ppu_axis_map_i32", None)
+                    if _ax_i32 is None:
+                        _raw_ax = getattr(self.rotary_emb, "axis_map", None)
+                        if _raw_ax is not None:
+                            _ax_i32 = _raw_ax.to(
+                                device=hidden_states.device, dtype=torch.int32
+                            ).contiguous()
+                            self._ppu_axis_map_i32 = _ax_i32
+                if positions.ndim == 1 or _ax_i32 is not None:
+                    _res = try_ppu_qk_norm_rope_gate_bf16(
+                        qkv,
+                        self.q_norm.weight.data,
+                        self.k_norm.weight.data,
+                        self.rotary_emb.cos_sin_cache,
+                        positions,
+                        self.q_norm.variance_epsilon,
+                        mrope_axis_map_i32=_ax_i32,
+                    )
+                    if _res is not None:
+                        q_out, k_out, gate_out = _res
+                        seq_len = hidden_states.shape[0]
+                        v = qkv[:, self.q_size * 2 + self.kv_size :]
+                        return (
+                            q_out.view(seq_len, -1),
+                            k_out.view(seq_len, -1),
+                            v,
+                            gate_out.view(seq_len, -1),
+                        )
         if self.attn_output_gate:
             q_gate, k, v = qkv.split(
                 [self.q_size * 2, self.kv_size, self.kv_size], dim=-1
@@ -1765,7 +1823,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
                 attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
             elif not _is_npu:
-                attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    is_ppu_sm89,
+                    try_ppu_sigmoid_mul_inplace,
+                )
+                if not (is_ppu_sm89() and try_ppu_sigmoid_mul_inplace(attn_output, gate)):
+                    attn_output = fused_sigmoid_mul(attn_output, gate, inplace=True)
             else:
                 gate_val = gate.reshape(gate.shape[0], -1) if gate.ndim == 3 else gate
                 attn_output = npu_fused_sigmoid_mul(attn_output, gate_val.contiguous())

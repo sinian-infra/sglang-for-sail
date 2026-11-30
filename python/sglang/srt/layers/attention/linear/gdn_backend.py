@@ -1186,39 +1186,70 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     mixed_qkv_to_track
                 )
 
-            mixed_qkv = self._convolve_prefill(
-                layer,
-                forward_batch,
-                mixed_qkv,
-                conv_states_contig,
-                state_cache_indices,
-            )
+            _ppu_split_qkv = None
+            if (
+                self.forward_metadata.conv_block_table is None
+                and layer.activation == "silu"
+                and layer.bias is None
+                and forward_batch.extend_seq_lens_cpu is not None
+                and layer.num_q_heads == 16
+                and layer.num_k_heads == 16
+                and layer.num_v_heads == 32
+                and layer.head_q_dim == 128
+                and layer.head_k_dim == 128
+                and layer.head_v_dim == 128
+                and not self._use_strided_target_verify_qkv
+            ):
+                from sglang.kernels.ops.ppu_decode_kernels import (
+                    try_ppu_causal_conv1d_split_l2norm_prefill,
+                )
+                _ppu_split_qkv = try_ppu_causal_conv1d_split_l2norm_prefill(
+                    mixed_qkv,
+                    layer.conv_weights,
+                    layer.bias,
+                    conv_states_contig,
+                    forward_batch.extend_prefix_lens > 0,
+                    state_cache_indices,
+                    self.forward_metadata.query_start_loc,
+                    forward_batch.extend_seq_lens_cpu,
+                )
+            if _ppu_split_qkv is None:
+                mixed_qkv = self._convolve_prefill(
+                    layer,
+                    forward_batch,
+                    mixed_qkv,
+                    conv_states_contig,
+                    state_cache_indices,
+                )
 
-        actual_seq_len = mixed_qkv.shape[0]
-        qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
-        if (
-            (is_cuda() or is_hip() or is_xpu())
-            and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
-            and not self._use_strided_target_verify_qkv
-        ):
-            query, key, value = fused_qkv_split_gdn_prefill(
-                mixed_qkv,
-                layer.num_q_heads,
-                layer.num_k_heads,
-                layer.num_v_heads,
-                layer.head_q_dim,
-                layer.head_k_dim,
-                layer.head_v_dim,
-            )
+        if not is_target_verify and _ppu_split_qkv is not None:
+            query, key, value = _ppu_split_qkv
         else:
-            query, key, value = torch.split(
-                mixed_qkv,
-                [layer.q_dim, layer.k_dim, layer.v_dim],
-                dim=-1,
-            )
-            query = query.view(1, actual_seq_len, layer.num_q_heads, layer.head_q_dim)
-            key = key.view(1, actual_seq_len, layer.num_k_heads, layer.head_k_dim)
-            value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
+            actual_seq_len = mixed_qkv.shape[0]
+            qkv_dim = layer.q_dim + layer.k_dim + layer.v_dim
+            if (
+                (is_cuda() or is_hip() or is_xpu())
+                and qkv_dim <= MAX_FUSED_QKV_SPLIT_DIM
+                and not self._use_strided_target_verify_qkv
+            ):
+                query, key, value = fused_qkv_split_gdn_prefill(
+                    mixed_qkv,
+                    layer.num_q_heads,
+                    layer.num_k_heads,
+                    layer.num_v_heads,
+                    layer.head_q_dim,
+                    layer.head_k_dim,
+                    layer.head_v_dim,
+                )
+            else:
+                query, key, value = torch.split(
+                    mixed_qkv,
+                    [layer.q_dim, layer.k_dim, layer.v_dim],
+                    dim=-1,
+                )
+                query = query.view(1, actual_seq_len, layer.num_q_heads, layer.head_q_dim)
+                key = key.view(1, actual_seq_len, layer.num_k_heads, layer.head_k_dim)
+                value = value.view(1, actual_seq_len, layer.num_v_heads, layer.head_v_dim)
 
         if is_target_verify:
             # ReplaySSM verify protocols: fold-every-commit (ring-write during
