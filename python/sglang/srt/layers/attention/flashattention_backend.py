@@ -132,15 +132,31 @@ class FlashAttentionMetadata:
 def _ppu_sm89_decode_num_splits(
     is_ppu: bool, batch_size: int, tp_k_head_num: int
 ) -> int:
-    if not is_ppu or tp_k_head_num != 2 or batch_size < 1:
+    if not is_ppu or tp_k_head_num < 1 or batch_size < 1:
         return 0
-    if batch_size <= 4:
+    if tp_k_head_num == 2:
+        # Exact ZW-M890P tuned table for 2 KV heads (e.g., Qwen3.5-35B-A3B).
+        if batch_size <= 4:
+            return 32
+        if batch_size <= 20:
+            return 8
+        if batch_size <= 36:
+            return 4
+        if batch_size <= 96:
+            return 2
+        return 1
+    # Generic ZW-M890P (39 SM) SM-saturation heuristic for arbitrary GQA KV heads
+    # (e.g., Qwen3.5-9B/27B with 4 KV heads, Qwen3/Llama with 4/8 KV heads).
+    eff_b = batch_size * tp_k_head_num
+    if eff_b <= 8:
         return 32
-    if batch_size <= 20:
+    if eff_b <= 16:
+        return 16
+    if eff_b <= 40:
         return 8
-    if batch_size <= 36:
+    if eff_b <= 72:
         return 4
-    if batch_size <= 96:
+    if eff_b <= 192:
         return 2
     return 1
 

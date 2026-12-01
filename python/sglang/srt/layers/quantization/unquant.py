@@ -175,6 +175,10 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
         # model shapes (e.g. K=5120 dense models) stay on upstream acblas with zero JIT warmup tax.
         if k not in (512, 2048, 4096):
             return False
+        # For large K>=4096 projections (N >= 10240, e.g. dense MLP gate_up / qkvz / lm_head),
+        # generic 12-bit covers M <= 64 and acblas beats DeepGEMM at M >= 64 without JIT warmup.
+        if k >= 4096 and n >= 10240:
+            return False
         m = x.numel() // x.shape[-1]
         if m > 128:
             if m >= 1024 and (
@@ -636,6 +640,28 @@ def _bf16_gemm_dispatch_impl(
 ) -> torch.Tensor:
     if (
         addend is None
+        and bias is None
+        and _is_ppu
+        and x.dtype == torch.bfloat16
+        and weight.dtype == torch.bfloat16
+        and weight.shape[1] >= 2560
+        and x.is_contiguous()
+        and weight.is_contiguous()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        _x_shapes = x.shape
+        _m = x.numel() // _x_shapes[-1]
+        if 1 <= _m <= 64:
+            from sglang.kernels.ops.ppu_12bit_kernels import try_ppu_12bit_dense
+
+            _out12 = torch.empty(
+                (_m, weight.shape[0]), dtype=torch.bfloat16, device=x.device
+            )
+            if try_ppu_12bit_dense(x.view(_m, _x_shapes[-1]), weight, _out12):
+                return _out12.view(*_x_shapes[:-1], weight.shape[0])
+    if (
+        addend is None
         and _ppu_bf16_dense_enabled()
         and _is_k_major_bf16_dense(x, weight, bias)
     ):
@@ -744,6 +770,21 @@ class UnquantizedEmbeddingMethod(QuantizeMethodBase):
         layer.register_parameter("weight", weight)
         set_weight_attrs(weight, extra_weight_attrs)
 
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if _is_ppu and not is_batch_invariant_mode_enabled():
+            w = getattr(layer, "weight", None)
+            if (
+                layer.__class__.__name__ == "ParallelLMHead"
+                and w is not None
+                and w.is_cuda
+                and w.dtype == torch.bfloat16
+                and w.ndim == 2
+                and w.shape[1] >= 2560
+            ):
+                from sglang.kernels.ops.ppu_12bit_kernels import prepack_dense_12bit
+
+                prepack_dense_12bit(w)
+
     def apply(
         self,
         layer: torch.nn.Module,
@@ -806,6 +847,17 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 from sglang.kernels.ops.ppu_12bit_kernels import prepack_qkv_12bit
 
                 prepack_qkv_12bit(w)
+            elif (
+                w is not None
+                and w.is_cuda
+                and w.dtype == torch.bfloat16
+                and w.ndim == 2
+                and w.shape[1] >= 2560
+                and getattr(layer, "bias", None) is None
+            ):
+                from sglang.kernels.ops.ppu_12bit_kernels import prepack_dense_12bit
+
+                prepack_dense_12bit(w)
 
     def apply(
         self,
@@ -848,6 +900,30 @@ class UnquantizedLinearMethod(LinearMethodBase):
                 # keeping the per-shape kernel choice.
                 return bf16_gemm_dispatch(x, layer.weight, bias)
             return _bf16_gemm_dispatch_impl(x, layer.weight, bias)
+
+        # PPU: generic 12-bit PRMT-LUT8 dense GEMM for large K>=2560 BF16 weights
+        # (leaves K=2048 35B-A3B paths completely untouched).
+        if (
+            _is_ppu
+            and bias is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and layer.weight.dtype == torch.bfloat16
+            and layer.weight.shape[1] >= 2560
+            and x.is_contiguous()
+            and layer.weight.is_contiguous()
+            and not is_batch_invariant_mode_enabled()
+        ):
+            _x_shapes = x.shape
+            _m = x.numel() // _x_shapes[-1]
+            if 1 <= _m <= 64:
+                from sglang.kernels.ops.ppu_12bit_kernels import try_ppu_12bit_dense
+
+                _out12 = torch.empty(
+                    (_m, layer.weight.shape[0]), dtype=torch.bfloat16, device=x.device
+                )
+                if try_ppu_12bit_dense(x.view(_m, _x_shapes[-1]), layer.weight, _out12):
+                    return _out12.view(*_x_shapes[:-1], layer.weight.shape[0])
 
         # PPU: route K-major BF16 dense GEMM to DeepGEMM only when the switch
         # is explicitly enabled; everything else keeps the acblas path below.

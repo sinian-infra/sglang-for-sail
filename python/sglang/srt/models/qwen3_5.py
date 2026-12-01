@@ -736,6 +736,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         qkvz.weight.data = fused[: self._fused_in_proj_qkvz_width]
         ba.weight.data = fused[self._fused_in_proj_qkvz_width :]
         self._fused_in_proj_weight = fused
+        if _is_ppu_sm89_chip() and fused.shape[1] >= 2560:
+            from sglang.kernels.ops.ppu_12bit_kernels import prepack_dense_12bit
+
+            prepack_dense_12bit(fused)
 
     def _finalize_fused_fp8_in_proj(self) -> bool:
         """Pack loaded Quark per-channel FP8 projections without requantizing."""
@@ -1533,10 +1537,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         qkv, _ = self.qkv_proj(hidden_states)
         if (
             self.attn_output_gate
-            and self.num_heads == 16
-            and self.num_kv_heads == 2
+            and self.num_heads >= 1
+            and self.num_kv_heads >= 1
             and self.head_dim == 256
-            and self.rotary_emb.rotary_dim == 64
+            and self.rotary_emb.rotary_dim in (64, 128, 256)
             and positions.ndim in (1, 2)
         ):
             from sglang.kernels.ops.ppu_decode_kernels import (
@@ -1564,6 +1568,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                         positions,
                         self.q_norm.variance_epsilon,
                         mrope_axis_map_i32=_ax_i32,
+                        num_q=self.num_heads,
+                        num_kv=self.num_kv_heads,
+                        rotary_dim=self.rotary_emb.rotary_dim,
                     )
                     if _res is not None:
                         q_out, k_out, gate_out = _res
@@ -1747,10 +1754,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             and self.attn_output_gate
             and forward_batch.forward_mode.is_decode()
             and positions.ndim in (1, 2)
-            and self.num_heads == 16
-            and self.num_kv_heads == 2
+            and self.num_heads >= 1
+            and self.num_kv_heads >= 1
             and self.head_dim == 256
-            and self.rotary_emb.rotary_dim == 64
+            and self.rotary_emb.rotary_dim in (64, 128, 256)
             and self.attn.k_scale is None
             and self.attn.v_scale is None
             and not getattr(self.attn, "is_cross_attention", False)
@@ -1781,7 +1788,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                     _write_loc = forward_batch.out_cache_loc
                 if (
                     k_buf.ndim == 3
-                    and k_buf.shape[1:] == (2, 256)
+                    and k_buf.shape[1:] == (self.num_kv_heads, 256)
                     and k_buf.dtype == torch.float8_e4m3fn
                     and k_buf.is_contiguous()
                     and v_buf.is_contiguous()
@@ -1799,6 +1806,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                         v_buf,
                         self.q_norm.variance_epsilon,
                         mrope_axis_map_i32=_ax_i32,
+                        num_q=self.num_heads,
+                        num_kv=self.num_kv_heads,
+                        rotary_dim=self.rotary_emb.rotary_dim,
                     )
                     if _res is not None:
                         q_fp8, gate_out = _res

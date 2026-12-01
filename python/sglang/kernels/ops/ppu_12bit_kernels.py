@@ -21,6 +21,7 @@ import importlib.util
 import logging
 import os
 import threading
+from typing import Optional
 import weakref
 
 import torch
@@ -1049,6 +1050,260 @@ void dense_qkv_12bit_aiu_cuda(
         launch_dense<64, 4, 1, 2, 128, 2, 2>(A, lo, hi, luts, D);
     }
 }
+
+// ============================================================================
+// 6. Generic high-occupancy __ldcs + optional Split-K 12-bit Dense GEMM
+//    Works for any BF16 linear layer (N % 64 == 0, K % 256 == 0) across models
+//    (Qwen3.5-9B/27B, Qwen3, Llama, etc.) without touching K=2048 35B paths.
+// ============================================================================
+template <int BM, int WARPS_N, int N_TILES, int BK, int STAGES, int MIN_BLKS, bool SPLIT_K>
+__global__ __launch_bounds__(WARPS_N * 32, MIN_BLKS)
+void ppu_dense_12bit_gen_kernel(
+    const cutlass::bfloat16_t* __restrict__ A,
+    const uint4* __restrict__ B_lo,
+    const uint2* __restrict__ B_hi,
+    const uint2* __restrict__ tile_luts,
+    void* __restrict__ D_raw,
+    int M, int N, int K, int sk_chunks
+) {
+    static constexpr int BN = WARPS_N * N_TILES * 16;
+    static constexpr int kMmasM = BM / 16;
+    static constexpr int kSmemAStageElems = BM * BK;
+    extern __shared__ __align__(128) char smem_raw[];
+    cutlass::bfloat16_t* smem_A = reinterpret_cast<cutlass::bfloat16_t*>(smem_raw);
+
+    const int num_n_tiles = N / BN;
+    int bid = blockIdx.x;
+    int sk_id = 0;
+    if constexpr (SPLIT_K) {
+        sk_id = bid % sk_chunks;
+        bid /= sk_chunks;
+    }
+    const int m_off = (bid / num_n_tiles) * BM;
+    const int n_off = (bid % num_n_tiles) * BN;
+
+    const int warp_id = __shfl_sync(0xFFFFFFFFU, threadIdx.x >> 5, 0);
+    const int lane = threadIdx.x & 31;
+    const int nt0 = (n_off >> 4) + warp_id * N_TILES;
+    const int num_kt = K >> 5;
+    const int total_k_stages = K / BK;
+
+    int ks_start = 0, ks_end = total_k_stages;
+    if constexpr (SPLIT_K) {
+        int per = (total_k_stages + sk_chunks - 1) / sk_chunks;
+        ks_start = sk_id * per;
+        ks_end = ks_start + per;
+        if (ks_end > total_k_stages) ks_end = total_k_stages;
+        if (ks_start >= ks_end) return;
+    }
+
+    uint2 luts[N_TILES];
+    const uint4* b_lo_base[N_TILES];
+    const uint2* b_hi_base[N_TILES];
+    #pragma unroll
+    for (int t = 0; t < N_TILES; ++t) {
+        luts[t] = tile_luts[nt0 + t];
+        b_lo_base[t] = B_lo + ((int64_t)(nt0 + t) * num_kt) * 32 + lane;
+        b_hi_base[t] = B_hi + ((int64_t)(nt0 + t) * num_kt) * 32 + lane;
+    }
+
+    float accum[kMmasM][N_TILES][8];
+    #pragma unroll
+    for (int m = 0; m < kMmasM; ++m)
+        #pragma unroll
+        for (int t = 0; t < N_TILES; ++t)
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) accum[m][t][i] = 0.0f;
+
+    using G2S_A = deep_gemm::copy::AiuG2SAtom<cutlass::bfloat16_t, BM, BK, 1>;
+    using S2R_A = deep_gemm::copy::TsmS2RAtom<cutlass::bfloat16_t, BM, BK, false>;
+    static constexpr int kRowStride16B = (BK * 2 > 128 ? 128 : BK * 2) / 16;
+    static constexpr int kMmaMStride16B = 16 * kRowStride16B;
+
+    int tsm_a_stage[STAGES];
+    #pragma unroll
+    for (int s = 0; s < STAGES; ++s)
+        tsm_a_stage[s] = deep_gemm::arch::smem_ptr_to_tsm_base(smem_A + s * kSmemAStageElems, 0);
+
+    static constexpr int kSuperTiles = BK / 32;
+
+    if (warp_id == 0) {
+        #pragma unroll
+        for (int s = 0; s < STAGES - 1; ++s) {
+            if (ks_start + s < ks_end)
+                G2S_A::load(smem_A + s * kSmemAStageElems, A, M, K, m_off, (ks_start + s) * BK);
+            cutlass::arch::cp_async_fence();
+        }
+    }
+
+    int kt0 = ks_start * kSuperTiles;
+    uint4 cur_lo[N_TILES]; uint2 cur_hi[N_TILES];
+    #pragma unroll
+    for (int t = 0; t < N_TILES; ++t) {
+        cur_lo[t] = __ldcs(b_lo_base[t] + kt0 * 32);
+        cur_hi[t] = __ldcs(b_hi_base[t] + kt0 * 32);
+    }
+
+    int n_iter = ks_end - ks_start;
+    for (int it = 0; it < n_iter; ++it) {
+        int ks = ks_start + it;
+        int cur_stage = it % STAGES;
+        int next_it = it + (STAGES - 1);
+        if (warp_id == 0) {
+            if (next_it < n_iter)
+                G2S_A::load(smem_A + (next_it % STAGES) * kSmemAStageElems, A, M, K, m_off, (ks_start + next_it) * BK);
+            cutlass::arch::cp_async_fence();
+            cutlass::arch::cp_async_wait<STAGES - 1>();
+        }
+        __syncthreads();
+        int tsm_base = tsm_a_stage[cur_stage];
+
+        #pragma unroll
+        for (int st = 0; st < kSuperTiles; ++st) {
+            bool has_nxt = (st + 1 < kSuperTiles) || (it + 1 < n_iter);
+            uint4 nxt_lo[N_TILES]; uint2 nxt_hi[N_TILES];
+            if (has_nxt) {
+                int nxt_kt = ks * kSuperTiles + st + 1;
+                #pragma unroll
+                for (int t = 0; t < N_TILES; ++t) {
+                    nxt_lo[t] = __ldcs(b_lo_base[t] + nxt_kt * 32);
+                    nxt_hi[t] = __ldcs(b_hi_base[t] + nxt_kt * 32);
+                }
+            }
+            int k_step0 = st * 2;
+            uint32_t b0[N_TILES][4];
+            #pragma unroll
+            for (int t = 0; t < N_TILES; ++t) {
+                uint32_t h0 = __byte_perm(luts[t].x, luts[t].y, (cur_hi[t].x)       & 0x7777u) | __byte_perm(0x00008000u, 0u, (cur_hi[t].x >> 3)  & 0x1111u);
+                uint32_t h1 = __byte_perm(luts[t].x, luts[t].y, (cur_hi[t].x >> 16) & 0x7777u) | __byte_perm(0x00008000u, 0u, (cur_hi[t].x >> 19) & 0x1111u);
+                b0[t][0] = __byte_perm(cur_lo[t].x, h0, 0x5140u); b0[t][1] = __byte_perm(cur_lo[t].x, h0, 0x7362u);
+                b0[t][2] = __byte_perm(cur_lo[t].y, h1, 0x5140u); b0[t][3] = __byte_perm(cur_lo[t].y, h1, 0x7362u);
+            }
+            uint32_t fa[2][4];
+            S2R_A::load(tsm_base, k_step0, fa[0]);
+            #pragma unroll
+            for (int m = 0; m < kMmasM; ++m) {
+                if (m + 1 < kMmasM) S2R_A::load(tsm_base + (m + 1) * kMmaMStride16B, k_step0, fa[(m + 1) & 1]);
+                #pragma unroll
+                for (int t = 0; t < N_TILES; ++t) deep_gemm::mma::Bf16MmaAtom::mma(accum[m][t], fa[m & 1], b0[t], accum[m][t]);
+            }
+            #pragma unroll
+            for (int t = 0; t < N_TILES; ++t) {
+                uint32_t h2 = __byte_perm(luts[t].x, luts[t].y, (cur_hi[t].y)       & 0x7777u) | __byte_perm(0x00008000u, 0u, (cur_hi[t].y >> 3)  & 0x1111u);
+                uint32_t h3 = __byte_perm(luts[t].x, luts[t].y, (cur_hi[t].y >> 16) & 0x7777u) | __byte_perm(0x00008000u, 0u, (cur_hi[t].y >> 19) & 0x1111u);
+                b0[t][0] = __byte_perm(cur_lo[t].z, h2, 0x5140u); b0[t][1] = __byte_perm(cur_lo[t].z, h2, 0x7362u);
+                b0[t][2] = __byte_perm(cur_lo[t].w, h3, 0x5140u); b0[t][3] = __byte_perm(cur_lo[t].w, h3, 0x7362u);
+            }
+            S2R_A::load(tsm_base, k_step0 + 1, fa[0]);
+            #pragma unroll
+            for (int m = 0; m < kMmasM; ++m) {
+                if (m + 1 < kMmasM) S2R_A::load(tsm_base + (m + 1) * kMmaMStride16B, k_step0 + 1, fa[(m + 1) & 1]);
+                #pragma unroll
+                for (int t = 0; t < N_TILES; ++t) deep_gemm::mma::Bf16MmaAtom::mma(accum[m][t], fa[m & 1], b0[t], accum[m][t]);
+            }
+            if (has_nxt) {
+                #pragma unroll
+                for (int t = 0; t < N_TILES; ++t) { cur_lo[t] = nxt_lo[t]; cur_hi[t] = nxt_hi[t]; }
+            }
+        }
+        __syncthreads();
+    }
+    if (warp_id == 0) cutlass::arch::cp_async_wait<0>();
+
+    if constexpr (!SPLIT_K) {
+        using EpBF16 = deep_gemm::epilogue::Epilogue<
+            cutlass::bfloat16_t, deep_gemm::mma::Tc02Mma16x16x16CLayout, BM, N_TILES * 16, true, true>;
+        EpBF16::store(m_off, n_off, 0, warp_id, lane, reinterpret_cast<cutlass::bfloat16_t*>(D_raw), N, M, N, accum);
+    } else {
+        float* part = reinterpret_cast<float*>(D_raw) + (int64_t)sk_id * M * N;
+        using EpF32 = deep_gemm::epilogue::Epilogue<
+            float, deep_gemm::mma::Tc02Mma16x16x16CLayout, BM, N_TILES * 16, true, true>;
+        EpF32::store(m_off, n_off, 0, warp_id, lane, part, N, M, N, accum);
+    }
+}
+
+__global__ void reduce_sk_to_bf16_kernel(
+    const float* __restrict__ part, __nv_bfloat16* __restrict__ out, int total, int sk
+) {
+    int idx = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (idx + 3 >= total) return;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int k = 0; k < sk; ++k) {
+        float4 v = *reinterpret_cast<const float4*>(part + (int64_t)k * total + idx);
+        s0 += v.x; s1 += v.y; s2 += v.z; s3 += v.w;
+    }
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(s0, s1);
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(s2, s3);
+    uint2 u; memcpy(&u.x, &b0, 4); memcpy(&u.y, &b1, 4);
+    *reinterpret_cast<uint2*>(out + idx) = u;
+}
+
+template <int BM, int WN, int NT, int BK, int ST, int MB>
+static void launch_dense_gen_nosk(
+    torch::Tensor A, torch::Tensor lo, torch::Tensor hi, torch::Tensor luts, torch::Tensor D
+) {
+    static constexpr int BN = WN * NT * 16;
+    static constexpr int kSmem = ST * BM * BK * 2;
+    static bool set = false;
+    if (!set) {
+        cudaFuncSetAttribute(ppu_dense_12bit_gen_kernel<BM,WN,NT,BK,ST,MB,false>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        set = true;
+    }
+    int M = (int)A.size(0), K = (int)A.size(1), N = (int)D.size(1);
+    int grid = ((M + BM - 1) / BM) * (N / BN);
+    ppu_dense_12bit_gen_kernel<BM,WN,NT,BK,ST,MB,false><<<grid, WN * 32, kSmem, at::cuda::getCurrentCUDAStream()>>>(
+        (const cutlass::bfloat16_t*)A.data_ptr(), (const uint4*)lo.data_ptr(), (const uint2*)hi.data_ptr(), (const uint2*)luts.data_ptr(),
+        D.data_ptr(), M, N, K, 1);
+}
+
+template <int BM, int WN, int NT, int BK, int ST, int MB>
+static void launch_dense_gen_sk(
+    torch::Tensor A, torch::Tensor lo, torch::Tensor hi, torch::Tensor luts, torch::Tensor part, torch::Tensor D, int sk
+) {
+    static constexpr int BN = WN * NT * 16;
+    static constexpr int kSmem = ST * BM * BK * 2;
+    static bool set = false;
+    if (!set) {
+        cudaFuncSetAttribute(ppu_dense_12bit_gen_kernel<BM,WN,NT,BK,ST,MB,true>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem);
+        set = true;
+    }
+    int M = (int)A.size(0), K = (int)A.size(1), N = (int)D.size(1);
+    int grid = ((M + BM - 1) / BM) * (N / BN) * sk;
+    auto st = at::cuda::getCurrentCUDAStream();
+    ppu_dense_12bit_gen_kernel<BM,WN,NT,BK,ST,MB,true><<<grid, WN * 32, kSmem, st>>>(
+        (const cutlass::bfloat16_t*)A.data_ptr(), (const uint4*)lo.data_ptr(), (const uint2*)hi.data_ptr(), (const uint2*)luts.data_ptr(),
+        part.data_ptr(), M, N, K, sk);
+    int tot = M * N;
+    reduce_sk_to_bf16_kernel<<<(tot / 4 + 255) / 256, 256, 0, st>>>(
+        (const float*)part.data_ptr(), (__nv_bfloat16*)D.data_ptr(), tot, sk);
+}
+
+void dense_12bit_generic_cuda(
+    torch::Tensor A, torch::Tensor lo, torch::Tensor hi, torch::Tensor luts,
+    torch::Tensor part, torch::Tensor D, int sk
+) {
+    int M = (int)A.size(0);
+    int N = (int)D.size(1);
+    if (sk > 1) {
+        if (M <= 16) {
+            launch_dense_gen_sk<16, 2, 1, 256, 2, 4>(A, lo, hi, luts, part, D, sk);
+        } else {
+            launch_dense_gen_sk<32, 4, 1, 256, 2, 2>(A, lo, hi, luts, part, D, sk);
+        }
+        return;
+    }
+    if (M <= 16) {
+        launch_dense_gen_nosk<16, 4, 1, 256, 2, 3>(A, lo, hi, luts, D);
+    } else if (M <= 32) {
+        if ((N & 127) == 0 && N >= 16384) {
+            launch_dense_gen_nosk<32, 8, 1, 256, 2, 1>(A, lo, hi, luts, D);
+        } else {
+            launch_dense_gen_nosk<32, 4, 1, 256, 2, 2>(A, lo, hi, luts, D);
+        }
+    } else {
+        launch_dense_gen_nosk<64, 4, 2, 128, 2, 2>(A, lo, hi, luts, D);
+    }
+}
 '''
 
 _CPP_HDR = """
@@ -1073,6 +1328,9 @@ void lm_head_12bit_aiu_cuda(
     torch::Tensor A, torch::Tensor lo, torch::Tensor hi, torch::Tensor luts, torch::Tensor D);
 void dense_qkv_12bit_aiu_cuda(
     torch::Tensor A, torch::Tensor lo, torch::Tensor hi, torch::Tensor luts, torch::Tensor D);
+void dense_12bit_generic_cuda(
+    torch::Tensor A, torch::Tensor lo, torch::Tensor hi, torch::Tensor luts,
+    torch::Tensor part, torch::Tensor D, int sk);
 """
 
 
@@ -1153,6 +1411,7 @@ def _get_mod():
                             "moe_12bit_prefill_bm32_cuda",
                             "lm_head_12bit_aiu_cuda",
                             "dense_qkv_12bit_aiu_cuda",
+                            "dense_12bit_generic_cuda",
                         ],
                         extra_include_paths=_find_deep_gemm_includes(),
                         extra_cuda_cflags=["-O3"],
@@ -1539,4 +1798,101 @@ def try_ppu_12bit_qkvzba(
     if mod is None:
         return False
     mod.dense_qkv_12bit_aiu_cuda(x.contiguous(), packed[0], packed[1], packed[2], out)
+    return True
+
+
+_DENSE_12BIT_CACHE: dict = {}
+_SK_PART_BUF: Optional[torch.Tensor] = None
+_SK_DUMMY_BUF: Optional[torch.Tensor] = None
+
+
+def is_generic_dense_12bit_shape(N: int, K: int) -> bool:
+    """Generic large BF16 linear shape check (K >= 2560, leaves K=2048 35B paths untouched)."""
+    return (
+        K >= 2560
+        and (K % 256 == 0)
+        and N >= 2560
+        and (N % 64 == 0)
+        and (N * K >= 24_000_000)
+    )
+
+
+def _should_use_dense_12bit_splitk(M: int, N: int, K: int) -> bool:
+    """Use Split-K=4 when CTA count along N is narrow relative to 39 SMs and K is deep."""
+    return (
+        M <= 32
+        and N <= 5120
+        and K >= 2 * N
+        and ((K // 256) % 4 == 0)
+    )
+
+
+def prepack_dense_12bit(weight: torch.Tensor) -> bool:
+    """Pre-pack any large BF16 linear weight into 12-bit PRMT-LUT8 before CG capture."""
+    if not is_ppu_12bit_enabled():
+        return False
+    if weight is None or not weight.is_cuda or weight.ndim != 2 or weight.dtype != torch.bfloat16:
+        return False
+    N, K = int(weight.shape[0]), int(weight.shape[1])
+    if not is_generic_dense_12bit_shape(N, K):
+        return False
+    ok = bool(_pack_dense_cached(_DENSE_12BIT_CACHE, weight, N, K))
+    if ok and not torch.cuda.is_current_stream_capturing():
+        global _SK_DUMMY_BUF
+        if _SK_DUMMY_BUF is None or _SK_DUMMY_BUF.device != weight.device:
+            _SK_DUMMY_BUF = torch.empty((1,), dtype=torch.float32, device=weight.device)
+        if _should_use_dense_12bit_splitk(32, N, K):
+            _get_sk_part_buf(4 * 32 * N, weight.device)
+    return ok
+
+
+def _get_sk_part_buf(elems: int, device: torch.device) -> Optional[torch.Tensor]:
+    global _SK_PART_BUF
+    if _SK_PART_BUF is None or _SK_PART_BUF.device != device or _SK_PART_BUF.numel() < elems:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        cap = max(elems, 4 * 32 * 5120)
+        _SK_PART_BUF = torch.empty((cap,), dtype=torch.float32, device=device)
+    return _SK_PART_BUF
+
+
+def try_ppu_12bit_dense(
+    x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor
+) -> bool:
+    """Generic high-occupancy __ldcs + optional Split-K 12-bit Dense GEMM for BF16 models."""
+    if not is_ppu_12bit_enabled():
+        return False
+    M = int(x.shape[0])
+    N = int(weight.shape[0])
+    K = int(weight.shape[1])
+    if M < 1 or M > 64 or not is_generic_dense_12bit_shape(N, K):
+        return False
+    # At 33 <= M <= 64, 12-bit 64x128 tile beats BF16 on wide matrices (N >= 16384, N % 128 == 0);
+    # narrow matrices (N < 16384) stay on native BF16 where acblas is faster.
+    if M > 32 and (N < 16384 or (N % 128 != 0)):
+        return False
+    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return False
+    packed = _pack_dense_cached(_DENSE_12BIT_CACHE, weight, N, K)
+    if not packed:
+        return False
+    mod = _get_mod()
+    if mod is None:
+        return False
+    # Narrow-N, wide-K matrices (e.g. MLP down_proj) use Split-K=4 to saturate 39 SMs.
+    sk = 4 if _should_use_dense_12bit_splitk(M, N, K) else 1
+    if sk > 1:
+        part = _get_sk_part_buf(sk * M * N, x.device)
+        if part is None:
+            return False
+    else:
+        global _SK_DUMMY_BUF
+        if _SK_DUMMY_BUF is None or _SK_DUMMY_BUF.device != x.device:
+            if torch.cuda.is_current_stream_capturing():
+                return False
+            _SK_DUMMY_BUF = torch.empty((1,), dtype=torch.float32, device=x.device)
+        part = _SK_DUMMY_BUF
+    mod.dense_12bit_generic_cuda(
+        x.contiguous(), packed[0], packed[1], packed[2], part, out, sk
+    )
     return True

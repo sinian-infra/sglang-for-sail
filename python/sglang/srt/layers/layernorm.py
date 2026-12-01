@@ -625,8 +625,25 @@ class RMSNorm(BaseFusedOp):
                 # we probably need to add another parameter to fused_add_rmsnorm
                 if post_residual_addition is not None:
                     residual = residual + post_residual_addition
-                fused_add_rmsnorm(x, residual, self.weight.data, self.variance_epsilon)
-                result = x, residual
+                if x.dtype == torch.bfloat16 and (x.shape[-1] & 7) == 0:
+                    from sglang.kernels.ops.ppu_decode_kernels import (
+                        try_ppu_fused_add_rmsnorm,
+                    )
+
+                    if try_ppu_fused_add_rmsnorm(
+                        x, residual, self.weight.data, self.variance_epsilon, add_one=False
+                    ):
+                        result = x, residual
+                    else:
+                        fused_add_rmsnorm(
+                            x, residual, self.weight.data, self.variance_epsilon
+                        )
+                        result = x, residual
+                else:
+                    fused_add_rmsnorm(
+                        x, residual, self.weight.data, self.variance_epsilon
+                    )
+                    result = x, residual
         else:
             result = rmsnorm(x, self.weight.data, self.variance_epsilon)
 
@@ -1147,13 +1164,19 @@ class GemmaRMSNorm(BaseFusedOp):
 
                 if check_and_clear_done_post_moe_norm(self, x, residual):
                     return x, residual
-            if x.shape[-1] == 2048 and x.dtype == torch.bfloat16:
+            if x.dtype == torch.bfloat16 and (x.shape[-1] & 7) == 0:
                 from sglang.kernels.ops.ppu_decode_kernels import (
+                    try_ppu_fused_add_rmsnorm,
                     try_ppu_gemma_fused_add_rmsnorm,
                 )
 
-                if try_ppu_gemma_fused_add_rmsnorm(
-                    x, residual, self.weight.data, self.variance_epsilon
+                if x.shape[-1] == 2048:
+                    if try_ppu_gemma_fused_add_rmsnorm(
+                        x, residual, self.weight.data, self.variance_epsilon
+                    ):
+                        return x, residual
+                elif try_ppu_fused_add_rmsnorm(
+                    x, residual, self.weight.data, self.variance_epsilon, add_one=True
                 ):
                     return x, residual
             gemma_fused_add_rmsnorm(

@@ -605,6 +605,7 @@ __global__ void ppu_gdn_3in1_decode_kernel(
     float* __restrict__ h_state,
     const IdxT* __restrict__ state_indices,
     float scale, float eps,
+    int H, int HV,
     int64_t stride_qkvz_b, int64_t stride_ba_b,
     int64_t stride_cs_b, int64_t stride_cs_d, int64_t stride_cs_p,
     int64_t stride_cw_d, int64_t stride_cw_w,
@@ -615,7 +616,7 @@ __global__ void ppu_gdn_3in1_decode_kernel(
     const int h_idx = blockIdx.x;
     const int bi = blockIdx.y;
     const int64_t s_idx = (int64_t)state_indices[bi];
-    constexpr int H = 16, HV = 32, QKV_DIM = 8192;
+    const int QKV_DIM = (2 * H + HV) * 128;
     const int hv0 = h_idx * 2;
     const int hv1 = hv0 + 1;
     if (s_idx < 0) {
@@ -1866,6 +1867,178 @@ void aiu_softmax_mega_gate_cuda(
     else launch_aiu_mg<16, 128, 128, 16, 32, 64, 2, 2>(x, w, sc, bar, out_w, out_i);
 }
 
+template <int WARPS, int HAS_BIAS, typename IdxT>
+__global__ void ppu_gdn_3in1_generic_kernel(
+    const __nv_bfloat16* __restrict__ qkvz,
+    const __nv_bfloat16* __restrict__ ba,
+    __nv_bfloat16* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const __nv_bfloat16* __restrict__ conv_b,
+    const float* __restrict__ A_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ out,
+    float* __restrict__ h_state,
+    const IdxT* __restrict__ state_indices,
+    float scale, float eps,
+    int H, int HV, int G,
+    int64_t stride_qkvz_b, int64_t stride_ba_b,
+    int64_t stride_cs_b, int64_t stride_cs_d, int64_t stride_cs_p,
+    int64_t stride_cw_d, int64_t stride_cw_w,
+    int64_t stride_h_b, int64_t num_slots
+) {
+    const int lane = threadIdx.x;
+    const int wid = threadIdx.y;
+    const int h_idx = blockIdx.x;
+    const int bi = blockIdx.y;
+    const int64_t s_idx = static_cast<int64_t>(state_indices[bi]);
+    const int hv0 = h_idx * G;
+    const int QKV_DIM = (2 * H + HV) * 128;
+
+    if (s_idx < 0 || s_idx >= num_slots) {
+        if (wid == 0) {
+            uint2 z0 = make_uint2(0, 0);
+            for (int p = 0; p < G; ++p) {
+                reinterpret_cast<uint2*>(out + ((int64_t)bi * HV + hv0 + p) * 128)[lane] = z0;
+            }
+        }
+        return;
+    }
+
+    __shared__ float4 sQ[32];
+    __shared__ float4 sK[32];
+    __shared__ float sV[128];
+    __shared__ float sO[128];
+    __shared__ float s_decay;
+    __shared__ float s_beta;
+
+    const __nv_bfloat16* qkvz_row = qkvz + (int64_t)bi * stride_qkvz_b;
+    const __nv_bfloat16* ba_row = ba + (int64_t)bi * stride_ba_b;
+    __nv_bfloat16* cs_row = conv_state + s_idx * stride_cs_b;
+
+    auto conv4_silu = [&](int ch_base) -> float4 {
+        float res[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int d = ch_base + j;
+            __nv_bfloat16 x_bf = qkvz_row[d];
+            __nv_bfloat16* cs_d = cs_row + (int64_t)d * stride_cs_d;
+            __nv_bfloat16 s0 = cs_d[0 * stride_cs_p];
+            __nv_bfloat16 s1 = cs_d[1 * stride_cs_p];
+            __nv_bfloat16 s2 = cs_d[2 * stride_cs_p];
+            cs_d[0 * stride_cs_p] = s1;
+            cs_d[1 * stride_cs_p] = s2;
+            cs_d[2 * stride_cs_p] = x_bf;
+
+            const __nv_bfloat16* cw_d = conv_w + (int64_t)d * stride_cw_d;
+            float acc = HAS_BIAS ? __bfloat162float(conv_b[d]) : 0.0f;
+            acc += __bfloat162float(__hmul(s0, cw_d[0 * stride_cw_w]));
+            acc += __bfloat162float(__hmul(s1, cw_d[1 * stride_cw_w]));
+            acc += __bfloat162float(__hmul(s2, cw_d[2 * stride_cw_w]));
+            acc += __bfloat162float(__hmul(x_bf, cw_d[3 * stride_cw_w]));
+            float co = acc / (1.0f + expf(-acc));
+            res[j] = __bfloat162float(__float2bfloat16(co));
+        }
+        return make_float4(res[0], res[1], res[2], res[3]);
+    };
+
+    if (wid == 0) {
+        float4 q4 = conv4_silu(h_idx * 128 + lane * 4);
+        float q_sq = q4.x*q4.x + q4.y*q4.y + q4.z*q4.z + q4.w*q4.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) q_sq += __shfl_xor_sync(0xffffffff, q_sq, off);
+        float qi = rsqrtf(q_sq + 1e-6f) * scale;
+        sQ[lane] = make_float4(q4.x*qi, q4.y*qi, q4.z*qi, q4.w*qi);
+    } else if (wid == 1) {
+        float4 k4 = conv4_silu(H * 128 + h_idx * 128 + lane * 4);
+        float k_sq = k4.x*k4.x + k4.y*k4.y + k4.z*k4.z + k4.w*k4.w;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) k_sq += __shfl_xor_sync(0xffffffff, k_sq, off);
+        float ki = rsqrtf(k_sq + 1e-6f);
+        sK[lane] = make_float4(k4.x*ki, k4.y*ki, k4.z*ki, k4.w*ki);
+    }
+    __syncthreads();
+
+    const float4 q4 = sQ[lane];
+    const float4 k4 = sK[lane];
+    float* h_base = h_state + s_idx * stride_h_b;
+    constexpr int ROWS_PER_HEAD = 128 / WARPS;
+
+    for (int p = 0; p < G; ++p) {
+        const int hv = hv0 + p;
+        if (wid == 0) {
+            float4 v4 = conv4_silu(2 * H * 128 + hv * 128 + lane * 4);
+            sV[lane*4+0] = v4.x; sV[lane*4+1] = v4.y; sV[lane*4+2] = v4.z; sV[lane*4+3] = v4.w;
+            if (lane == 0) {
+                float b_val = __bfloat162float(ba_row[hv]);
+                float a_val = __bfloat162float(ba_row[HV + hv]);
+                float x = a_val + __bfloat162float(dt_bias[hv]);
+                float sp = (x <= 20.0f) ? log1pf(expf(x)) : x;
+                s_decay = expf(-expf(A_log[hv]) * sp);
+                s_beta = __bfloat162float(__float2bfloat16(1.0f / (1.0f + expf(-b_val))));
+            }
+        }
+        __syncthreads();
+
+        const float decay = s_decay;
+        const float beta = s_beta;
+        float* h_head = h_base + (int64_t)hv * 16384;
+        float4 h_cur = __ldcs(reinterpret_cast<const float4*>(h_head + wid * 128) + lane);
+        #pragma unroll 4
+        for (int i = 0; i < ROWS_PER_HEAD; ++i) {
+            int v_idx = wid + i * WARPS;
+            float4 h_nxt;
+            if (i + 1 < ROWS_PER_HEAD) {
+                h_nxt = __ldcs(reinterpret_cast<const float4*>(h_head + (v_idx + WARPS) * 128) + lane);
+            }
+            h_cur.x *= decay; h_cur.y *= decay; h_cur.z *= decay; h_cur.w *= decay;
+            float hk = h_cur.x*k4.x + h_cur.y*k4.y + h_cur.z*k4.z + h_cur.w*k4.w;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) hk += __shfl_xor_sync(0xffffffff, hk, off);
+            float dv = (sV[v_idx] - hk) * beta;
+            h_cur.x = fmaf(dv, k4.x, h_cur.x);
+            h_cur.y = fmaf(dv, k4.y, h_cur.y);
+            h_cur.z = fmaf(dv, k4.z, h_cur.z);
+            h_cur.w = fmaf(dv, k4.w, h_cur.w);
+            reinterpret_cast<float4*>(h_head + v_idx * 128)[lane] = h_cur;
+
+            float ho = h_cur.x*q4.x + h_cur.y*q4.y + h_cur.z*q4.z + h_cur.w*q4.w;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ho += __shfl_down_sync(0xffffffff, ho, off);
+            if (lane == 0) sO[v_idx] = __bfloat162float(__float2bfloat16(ho));
+            h_cur = h_nxt;
+        }
+        __syncthreads();
+
+        if (wid == 0) {
+            float4 o4 = reinterpret_cast<const float4*>(sO)[lane];
+            float sq = o4.x*o4.x + o4.y*o4.y + o4.z*o4.z + o4.w*o4.w;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) sq += __shfl_xor_sync(0xffffffff, sq, off);
+            float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
+
+            uint2 w_raw = reinterpret_cast<const uint2*>(norm_w)[lane];
+            uint2 z_raw = reinterpret_cast<const uint2*>(qkvz_row + QKV_DIM + hv * 128)[lane];
+            const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w_raw);
+            const __nv_bfloat162* z2 = reinterpret_cast<const __nv_bfloat162*>(&z_raw);
+            float2 wf0 = __bfloat1622float2(w2[0]), wf1 = __bfloat1622float2(w2[1]);
+            float2 zf0 = __bfloat1622float2(z2[0]), zf1 = __bfloat1622float2(z2[1]);
+
+            float r0 = (o4.x * inv_rms * wf0.x) * (zf0.x / (1.0f + __expf(-zf0.x)));
+            float r1 = (o4.y * inv_rms * wf0.y) * (zf0.y / (1.0f + __expf(-zf0.y)));
+            float r2 = (o4.z * inv_rms * wf1.x) * (zf1.x / (1.0f + __expf(-zf1.x)));
+            float r3 = (o4.w * inv_rms * wf1.y) * (zf1.y / (1.0f + __expf(-zf1.y)));
+
+            uint2 out_raw;
+            __nv_bfloat162* out2 = reinterpret_cast<__nv_bfloat162*>(&out_raw);
+            out2[0] = __floats2bfloat162_rn(r0, r1);
+            out2[1] = __floats2bfloat162_rn(r2, r3);
+            reinterpret_cast<uint2*>(out + ((int64_t)bi * HV + hv) * 128)[lane] = out_raw;
+        }
+        __syncthreads();
+    }
+}
+
 void gdn_3in1_decode_cuda(
     torch::Tensor qkvz, torch::Tensor ba,
     torch::Tensor cs, torch::Tensor cw, c10::optional<torch::Tensor> cb,
@@ -1874,30 +2047,57 @@ void gdn_3in1_decode_cuda(
     double scale, double eps
 ) {
     const int B = (int)qkvz.size(0);
+    const int HV = (int)h.size(1);
+    const int H = ((int)qkvz.size(1) / 128 - 2 * HV) / 2;
+    const int G = HV / H;
     auto stream = at::cuda::getCurrentCUDAStream();
     const bool has_b = cb.has_value() && cb.value().defined();
     const __nv_bfloat16* cb_ptr = has_b ? (const __nv_bfloat16*)cb.value().data_ptr() : nullptr;
     const bool is_i64 = (sidx.scalar_type() == torch::kInt64);
 
-    #define DISPATCH_3IN1(W_, HB_, IT_) \
-        ppu_gdn_3in1_decode_kernel<W_, HB_, IT_><<<dim3(16, B), dim3(32, W_), 0, stream>>>( \
+    if (G == 2) {
+        #define DISPATCH_3IN1(W_, HB_, IT_) \
+            ppu_gdn_3in1_decode_kernel<W_, HB_, IT_><<<dim3(H, B), dim3(32, W_), 0, stream>>>( \
+                (const __nv_bfloat16*)qkvz.data_ptr(), (const __nv_bfloat16*)ba.data_ptr(), \
+                (__nv_bfloat16*)cs.data_ptr(), (const __nv_bfloat16*)cw.data_ptr(), cb_ptr, \
+                A_log.data_ptr<float>(), (const __nv_bfloat16*)dt_bias.data_ptr(), \
+                (const __nv_bfloat16*)nw.data_ptr(), (__nv_bfloat16*)out.data_ptr(), \
+                h.data_ptr<float>(), sidx.data_ptr<IT_>(), (float)scale, (float)eps, H, HV, \
+                qkvz.stride(0), ba.stride(0), cs.stride(0), cs.stride(1), cs.stride(2), \
+                cw.stride(0), cw.stride(1), h.stride(0))
+        #define DISPATCH_3IN1_W(W_) \
+            if (has_b) { if (is_i64) { DISPATCH_3IN1(W_, 1, int64_t); } else { DISPATCH_3IN1(W_, 1, int); } } \
+            else { if (is_i64) { DISPATCH_3IN1(W_, 0, int64_t); } else { DISPATCH_3IN1(W_, 0, int); } }
+
+        const int eff = B * H;
+        if (eff <= 64) { DISPATCH_3IN1_W(32); }
+        else if (eff <= 128) { DISPATCH_3IN1_W(16); }
+        else if (eff <= 256) { DISPATCH_3IN1_W(8); }
+        else { DISPATCH_3IN1_W(4); }
+        #undef DISPATCH_3IN1_W
+        #undef DISPATCH_3IN1
+        return;
+    }
+
+    #define DISPATCH_3IN1_GEN(W_, HB_, IT_) \
+        ppu_gdn_3in1_generic_kernel<W_, HB_, IT_><<<dim3(H, B), dim3(32, W_), 0, stream>>>( \
             (const __nv_bfloat16*)qkvz.data_ptr(), (const __nv_bfloat16*)ba.data_ptr(), \
             (__nv_bfloat16*)cs.data_ptr(), (const __nv_bfloat16*)cw.data_ptr(), cb_ptr, \
             A_log.data_ptr<float>(), (const __nv_bfloat16*)dt_bias.data_ptr(), \
             (const __nv_bfloat16*)nw.data_ptr(), (__nv_bfloat16*)out.data_ptr(), \
-            h.data_ptr<float>(), sidx.data_ptr<IT_>(), (float)scale, (float)eps, \
+            h.data_ptr<float>(), sidx.data_ptr<IT_>(), (float)scale, (float)eps, H, HV, G, \
             qkvz.stride(0), ba.stride(0), cs.stride(0), cs.stride(1), cs.stride(2), \
-            cw.stride(0), cw.stride(1), h.stride(0))
-    #define DISPATCH_3IN1_W(W_) \
-        if (has_b) { if (is_i64) { DISPATCH_3IN1(W_, 1, int64_t); } else { DISPATCH_3IN1(W_, 1, int); } } \
-        else { if (is_i64) { DISPATCH_3IN1(W_, 0, int64_t); } else { DISPATCH_3IN1(W_, 0, int); } }
+            cw.stride(0), cw.stride(1), h.stride(0), cs.size(0))
+    #define DISPATCH_3IN1_GEN_W(W_) \
+        if (has_b) { if (is_i64) { DISPATCH_3IN1_GEN(W_, 1, int64_t); } else { DISPATCH_3IN1_GEN(W_, 1, int); } } \
+        else { if (is_i64) { DISPATCH_3IN1_GEN(W_, 0, int64_t); } else { DISPATCH_3IN1_GEN(W_, 0, int); } }
 
-    if (B <= 4) { DISPATCH_3IN1_W(32); }
-    else if (B <= 8) { DISPATCH_3IN1_W(16); }
-    else if (B <= 16) { DISPATCH_3IN1_W(8); }
-    else { DISPATCH_3IN1_W(4); }
-    #undef DISPATCH_3IN1_W
-    #undef DISPATCH_3IN1
+    const int eff = B * H;
+    if (eff <= 128) { DISPATCH_3IN1_GEN_W(16); }
+    else if (eff <= 256) { DISPATCH_3IN1_GEN_W(8); }
+    else { DISPATCH_3IN1_GEN_W(4); }
+    #undef DISPATCH_3IN1_GEN_W
+    #undef DISPATCH_3IN1_GEN
 }
 
 void gdn_2in1_decode_cuda(
@@ -3782,6 +3982,7 @@ __global__ void ppu_gdn_3in1_vec8_s3_pf_kernel(
     float* __restrict__ h_state,
     const IdxT* __restrict__ state_indices,
     float scale, float eps,
+    int H, int HV,
     int64_t qkvz_s0, int64_t ba_s0, int64_t cs_s0, int64_t h_s0, int64_t num_slots
 ) {
     const int lane = threadIdx.x;
@@ -3789,8 +3990,10 @@ __global__ void ppu_gdn_3in1_vec8_s3_pf_kernel(
     const int h_idx = blockIdx.x;
     const int bi = blockIdx.y;
     const int64_t s_idx = static_cast<int64_t>(state_indices[bi]);
-    constexpr int HV = 32;
     const int hv0 = h_idx * 2;
+    const int k_off = H * 128;
+    const int v_off = 2 * H * 128;
+    const int z_off = (2 * H + HV) * 128;
 
     if (s_idx < 0 || s_idx >= num_slots) {
         if (wid < 2) {
@@ -3878,7 +4081,7 @@ __global__ void ppu_gdn_3in1_vec8_s3_pf_kernel(
         float sq = 0.0f;
         float kf[8];
         if (lane < 16) {
-            conv8_silu(2048 + h_idx * 128, kf);
+            conv8_silu(k_off + h_idx * 128, kf);
             #pragma unroll
             for (int i = 0; i < 8; ++i) sq += kf[i] * kf[i];
         }
@@ -3892,14 +4095,14 @@ __global__ void ppu_gdn_3in1_vec8_s3_pf_kernel(
     } else if (wid == 2) {
         if (lane < 16) {
             float vf[8];
-            conv8_silu(4096 + hv0 * 128, vf);
+            conv8_silu(v_off + hv0 * 128, vf);
             #pragma unroll
             for (int i = 0; i < 8; ++i) sV[0][lane * 8 + i] = vf[i];
         }
     } else if (wid == 3) {
         if (lane < 16) {
             float vf[8];
-            conv8_silu(4096 + (hv0 + 1) * 128, vf);
+            conv8_silu(v_off + (hv0 + 1) * 128, vf);
             #pragma unroll
             for (int i = 0; i < 8; ++i) sV[1][lane * 8 + i] = vf[i];
         }
@@ -3952,7 +4155,7 @@ __global__ void ppu_gdn_3in1_vec8_s3_pf_kernel(
         float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
 
         uint2 w_raw = reinterpret_cast<const uint2*>(norm_w)[lane];
-        uint2 z_raw = reinterpret_cast<const uint2*>(qkvz_row + 8192 + hv * 128)[lane];
+        uint2 z_raw = reinterpret_cast<const uint2*>(qkvz_row + z_off + hv * 128)[lane];
         const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w_raw);
         const __nv_bfloat162* z2 = reinterpret_cast<const __nv_bfloat162*>(&z_raw);
         float2 wf0 = __bfloat1622float2(w2[0]), wf1 = __bfloat1622float2(w2[1]);
@@ -3984,6 +4187,7 @@ __global__ void ppu_gdn_3in1_vec8_s3_h01_kernel(
     float* __restrict__ h_state,
     const IdxT* __restrict__ state_indices,
     float scale, float eps,
+    int H, int HV,
     int64_t qkvz_s0, int64_t ba_s0, int64_t cs_s0, int64_t h_s0, int64_t num_slots
 ) {
     const int lane = threadIdx.x;
@@ -3991,8 +4195,10 @@ __global__ void ppu_gdn_3in1_vec8_s3_h01_kernel(
     const int h_idx = blockIdx.x;
     const int bi = blockIdx.y;
     const int64_t s_idx = static_cast<int64_t>(state_indices[bi]);
-    constexpr int HV = 32;
     const int hv0 = h_idx * 2;
+    const int k_off = H * 128;
+    const int v_off = 2 * H * 128;
+    const int z_off = (2 * H + HV) * 128;
 
     if (s_idx < 0 || s_idx >= num_slots) {
         if (wid < 2) {
@@ -4080,7 +4286,7 @@ __global__ void ppu_gdn_3in1_vec8_s3_h01_kernel(
         float sq = 0.0f;
         float kf[8];
         if (lane < 16) {
-            conv8_silu(2048 + h_idx * 128, kf);
+            conv8_silu(k_off + h_idx * 128, kf);
             #pragma unroll
             for (int i = 0; i < 8; ++i) sq += kf[i] * kf[i];
         }
@@ -4094,14 +4300,14 @@ __global__ void ppu_gdn_3in1_vec8_s3_h01_kernel(
     } else if (wid == 2) {
         if (lane < 16) {
             float vf[8];
-            conv8_silu(4096 + hv0 * 128, vf);
+            conv8_silu(v_off + hv0 * 128, vf);
             #pragma unroll
             for (int i = 0; i < 8; ++i) sV[0][lane * 8 + i] = vf[i];
         }
     } else if (wid == 3) {
         if (lane < 16) {
             float vf[8];
-            conv8_silu(4096 + (hv0 + 1) * 128, vf);
+            conv8_silu(v_off + (hv0 + 1) * 128, vf);
             #pragma unroll
             for (int i = 0; i < 8; ++i) sV[1][lane * 8 + i] = vf[i];
         }
@@ -4167,7 +4373,7 @@ __global__ void ppu_gdn_3in1_vec8_s3_h01_kernel(
         float inv_rms = rsqrtf(sq * (1.0f / 128.0f) + eps);
 
         uint2 w_raw = reinterpret_cast<const uint2*>(norm_w)[lane];
-        uint2 z_raw = reinterpret_cast<const uint2*>(qkvz_row + 8192 + hv * 128)[lane];
+        uint2 z_raw = reinterpret_cast<const uint2*>(qkvz_row + z_off + hv * 128)[lane];
         const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w_raw);
         const __nv_bfloat162* z2 = reinterpret_cast<const __nv_bfloat162*>(&z_raw);
         float2 wf0 = __bfloat1622float2(w2[0]), wf1 = __bfloat1622float2(w2[1]);
@@ -4193,30 +4399,33 @@ void gdn_3in1_vec8_s3_cuda(
     double scale, double eps
 ) {
     int B = (int)qkvz.size(0);
+    int HV = (int)h.size(1);
+    int H = ((int)qkvz.size(1) / 128 - 2 * HV) / 2;
+    int eff = B * H;
     auto st = at::cuda::getCurrentCUDAStream();
-    #define RUN_PF(W, IT) ppu_gdn_3in1_vec8_s3_pf_kernel<W, IT><<<dim3(16, B), dim3(32, W), 0, st>>>( \
+    #define RUN_PF(W, IT) ppu_gdn_3in1_vec8_s3_pf_kernel<W, IT><<<dim3(H, B), dim3(32, W), 0, st>>>( \
         (const __nv_bfloat16*)qkvz.data_ptr(), (const __nv_bfloat16*)ba.data_ptr(), \
         (__nv_bfloat16*)cs.data_ptr(), (const __nv_bfloat16*)cw.data_ptr(), \
         A_log.data_ptr<float>(), (const __nv_bfloat16*)dt_bias.data_ptr(), \
         (const __nv_bfloat16*)nw.data_ptr(), (__nv_bfloat16*)out.data_ptr(), \
-        h.data_ptr<float>(), sidx.data_ptr<IT>(), (float)scale, (float)eps, \
+        h.data_ptr<float>(), sidx.data_ptr<IT>(), (float)scale, (float)eps, H, HV, \
         qkvz.stride(0), ba.stride(0), cs.stride(0), h.stride(0), cs.size(0))
-    #define RUN_H01(W, IT) ppu_gdn_3in1_vec8_s3_h01_kernel<W, IT><<<dim3(16, B), dim3(32, W), 0, st>>>( \
+    #define RUN_H01(W, IT) ppu_gdn_3in1_vec8_s3_h01_kernel<W, IT><<<dim3(H, B), dim3(32, W), 0, st>>>( \
         (const __nv_bfloat16*)qkvz.data_ptr(), (const __nv_bfloat16*)ba.data_ptr(), \
         (__nv_bfloat16*)cs.data_ptr(), (const __nv_bfloat16*)cw.data_ptr(), \
         A_log.data_ptr<float>(), (const __nv_bfloat16*)dt_bias.data_ptr(), \
         (const __nv_bfloat16*)nw.data_ptr(), (__nv_bfloat16*)out.data_ptr(), \
-        h.data_ptr<float>(), sidx.data_ptr<IT>(), (float)scale, (float)eps, \
+        h.data_ptr<float>(), sidx.data_ptr<IT>(), (float)scale, (float)eps, H, HV, \
         qkvz.stride(0), ba.stride(0), cs.stride(0), h.stride(0), cs.size(0))
     if (sidx.scalar_type() == torch::kInt64) {
-        if (B <= 12) { RUN_H01(8, int64_t); }
-        else if (B <= 24) { RUN_H01(4, int64_t); }
-        else if (B >= 40 && B <= 56) { RUN_PF(8, int64_t); }
+        if (eff <= 192) { RUN_H01(8, int64_t); }
+        else if (eff <= 384) { RUN_H01(4, int64_t); }
+        else if (eff >= 640 && eff <= 896) { RUN_PF(8, int64_t); }
         else { RUN_PF(4, int64_t); }
     } else {
-        if (B <= 12) { RUN_H01(8, int32_t); }
-        else if (B <= 24) { RUN_H01(4, int32_t); }
-        else if (B >= 40 && B <= 56) { RUN_PF(8, int32_t); }
+        if (eff <= 192) { RUN_H01(8, int32_t); }
+        else if (eff <= 384) { RUN_H01(4, int32_t); }
+        else if (eff >= 640 && eff <= 896) { RUN_PF(8, int32_t); }
         else { RUN_PF(4, int32_t); }
     }
     #undef RUN_PF
@@ -4237,28 +4446,31 @@ __global__ void ppu_qk_norm_rope_gate_bf16_warp_kernel(
     __nv_bfloat16* __restrict__ q_out,
     __nv_bfloat16* __restrict__ k_out,
     __nv_bfloat16* __restrict__ gate_out,
-    int B, int64_t qkv_stride, int64_t cs_stride, int64_t pos_row_stride, float eps
+    int B, int num_q, int num_kv, int rotary_dim,
+    int64_t qkv_stride, int64_t cs_stride, int64_t pos_row_stride, float eps
 ) {
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int gid = blockIdx.x * 4 + wid;
-    const int total = B * 18;
+    const int qk_heads = num_q + num_kv;
+    const int total = B * qk_heads;
     if (gid >= total) return;
 
-    const int tok = gid / 18;
-    const int by = gid - tok * 18;
-    const bool is_k = (by >= 16);
-    const int lh = is_k ? (by - 16) : by;
+    const int tok = gid / qk_heads;
+    const int by = gid - tok * qk_heads;
+    const bool is_k = (by >= num_q);
+    const int lh = is_k ? (by - num_q) : by;
     const int d0 = lane * 8;
+    const int64_t k_off = (int64_t)num_q * 512;
 
     const __nv_bfloat16* in_base = is_k
-        ? (qkv + (int64_t)tok * qkv_stride + 8192 + lh * 256)
+        ? (qkv + (int64_t)tok * qkv_stride + k_off + lh * 256)
         : (qkv + (int64_t)tok * qkv_stride + lh * 512);
     const __nv_bfloat16* w_ptr = is_k ? k_w : q_w;
 
     if (!is_k) {
         float4 g4 = *reinterpret_cast<const float4*>(in_base + 256 + d0);
-        *reinterpret_cast<float4*>(gate_out + ((int64_t)tok * 16 + lh) * 256 + d0) = g4;
+        *reinterpret_cast<float4*>(gate_out + ((int64_t)tok * num_q + lh) * 256 + d0) = g4;
     }
 
     float4 x4 = *reinterpret_cast<const float4*>(in_base + d0);
@@ -4286,21 +4498,24 @@ __global__ void ppu_qk_norm_rope_gate_bf16_warp_kernel(
         nf[i] = __bfloat162float(__float2bfloat16(xf[i] * inv_rms * wf[i]));
     }
 
+    const int rot_lanes = rotary_dim >> 3;
+    const int half_lanes = rot_lanes >> 1;
+    const int half_rot = rotary_dim >> 1;
     float partner[8];
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        partner[i] = __shfl_xor_sync(0xffffffff, nf[i], 4);
+        partner[i] = __shfl_xor_sync(0xffffffff, nf[i], half_lanes);
     }
-    if (lane < 8) {
-        const int r0 = (lane & 3) * 8;
-        const bool is_hi = (lane >= 4);
+    if (lane < rot_lanes) {
+        const int r0 = (lane & (half_lanes - 1)) * 8;
+        const bool is_hi = (lane >= half_lanes);
         if (axis_map == nullptr) {
             const int64_t pos = static_cast<int64_t>(positions[tok]);
             const CsT* cs = cos_sin_cache + pos * cs_stride;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 float c = load_cs_f32(cs, r0 + i);
-                float s = load_cs_f32(cs, 32 + r0 + i);
+                float s = load_cs_f32(cs, half_rot + r0 + i);
                 nf[i] = is_hi ? (nf[i] * c + partner[i] * s) : (nf[i] * c - partner[i] * s);
             }
         } else {
@@ -4310,7 +4525,7 @@ __global__ void ppu_qk_norm_rope_gate_bf16_warp_kernel(
                 int64_t pos = static_cast<int64_t>(positions[(int64_t)axis_map[r] * pos_row_stride + tok]);
                 const CsT* cs = cos_sin_cache + pos * cs_stride;
                 float c = load_cs_f32(cs, r);
-                float s = load_cs_f32(cs, 32 + r);
+                float s = load_cs_f32(cs, half_rot + r);
                 nf[i] = is_hi ? (nf[i] * c + partner[i] * s) : (nf[i] * c - partner[i] * s);
             }
         }
@@ -4323,19 +4538,21 @@ __global__ void ppu_qk_norm_rope_gate_bf16_warp_kernel(
         o2[i] = __floats2bfloat162_rn(nf[2*i], nf[2*i+1]);
     }
     if (is_k) {
-        *reinterpret_cast<float4*>(k_out + ((int64_t)tok * 2 + lh) * 256 + d0) = out4;
+        *reinterpret_cast<float4*>(k_out + ((int64_t)tok * num_kv + lh) * 256 + d0) = out4;
     } else {
-        *reinterpret_cast<float4*>(q_out + ((int64_t)tok * 16 + lh) * 256 + d0) = out4;
+        *reinterpret_cast<float4*>(q_out + ((int64_t)tok * num_q + lh) * 256 + d0) = out4;
     }
 }
 
 void qk_norm_rope_gate_bf16_warp_cuda(
     torch::Tensor qkv, torch::Tensor q_w, torch::Tensor k_w,
     torch::Tensor cos_sin, torch::Tensor pos, c10::optional<torch::Tensor> axis_map,
-    torch::Tensor q_out, torch::Tensor k_out, torch::Tensor gate_out, double eps
+    torch::Tensor q_out, torch::Tensor k_out, torch::Tensor gate_out, double eps, int64_t rotary_dim
 ) {
     int B = (int)qkv.size(0);
-    int grid = (B * 18 + 3) / 4;
+    int num_q = (int)q_out.size(1);
+    int num_kv = (int)k_out.size(1);
+    int grid = (B * (num_q + num_kv) + 3) / 4;
     auto st = at::cuda::getCurrentCUDAStream();
     const int32_t* ax = (axis_map.has_value() && axis_map->defined()) ? axis_map->data_ptr<int32_t>() : nullptr;
     int64_t prs = (pos.dim() == 2) ? pos.stride(0) : 0;
@@ -4345,7 +4562,7 @@ void qk_norm_rope_gate_bf16_warp_cuda(
         (const __nv_bfloat16*)qkv.data_ptr(), (const __nv_bfloat16*)q_w.data_ptr(), (const __nv_bfloat16*)k_w.data_ptr(), \
         (const CT*)cos_sin.data_ptr(), pos.data_ptr<PT>(), ax, \
         (__nv_bfloat16*)q_out.data_ptr(), (__nv_bfloat16*)k_out.data_ptr(), (__nv_bfloat16*)gate_out.data_ptr(), \
-        B, qkv.stride(0), cos_sin.stride(0), prs, (float)eps)
+        B, num_q, num_kv, (int)rotary_dim, qkv.stride(0), cos_sin.stride(0), prs, (float)eps)
     if (cs_f32) {
         if (pos_i64) { RUN_QKB(float, int64_t); } else { RUN_QKB(float, int32_t); }
     } else {
@@ -4371,22 +4588,27 @@ __global__ void ppu_qk_fp8_warp_decode_kernel(
     __nv_bfloat16* __restrict__ gate_out,
     uint8_t* __restrict__ k_cache,
     uint8_t* __restrict__ v_cache,
-    int B, int64_t qkv_stride, int64_t cs_stride, int64_t pos_row_stride, int64_t kv_slot_stride, float eps
+    int B, int num_q, int num_kv, int rotary_dim,
+    int64_t qkv_stride, int64_t cs_stride, int64_t pos_row_stride, int64_t kv_slot_stride, float eps
 ) {
     const int lane = threadIdx.x & 31;
     const int wid = threadIdx.x >> 5;
     const int gid = blockIdx.x * 4 + wid;
-    if (gid >= B * 20) return;
+    const int qk_heads = num_q + num_kv;
+    const int qkv_heads = num_q + 2 * num_kv;
+    if (gid >= B * qkv_heads) return;
 
-    const int tok = gid / 20;
-    const int by = gid - tok * 20;
+    const int tok = gid / qkv_heads;
+    const int by = gid - tok * qkv_heads;
     const int d0 = lane * 8;
+    const int64_t k_off = (int64_t)num_q * 512;
 
-    if (by >= 18) {
+    if (by >= qk_heads) {
         const int64_t slot = static_cast<int64_t>(loc[tok]);
         if (slot < 0) return;
-        const int vh = by - 18;
-        float4 v4 = *reinterpret_cast<const float4*>(qkv + (int64_t)tok * qkv_stride + 8704 + vh * 256 + d0);
+        const int vh = by - qk_heads;
+        const int64_t v_off = k_off + (int64_t)num_kv * 256;
+        float4 v4 = *reinterpret_cast<const float4*>(qkv + (int64_t)tok * qkv_stride + v_off + vh * 256 + d0);
         const __nv_bfloat162* v2 = reinterpret_cast<const __nv_bfloat162*>(&v4);
         uint16_t pk[4];
         #pragma unroll
@@ -4397,16 +4619,16 @@ __global__ void ppu_qk_fp8_warp_decode_kernel(
         return;
     }
 
-    const bool is_k = (by >= 16);
-    const int lh = is_k ? (by - 16) : by;
+    const bool is_k = (by >= num_q);
+    const int lh = is_k ? (by - num_q) : by;
     const __nv_bfloat16* in_base = is_k
-        ? (qkv + (int64_t)tok * qkv_stride + 8192 + lh * 256)
+        ? (qkv + (int64_t)tok * qkv_stride + k_off + lh * 256)
         : (qkv + (int64_t)tok * qkv_stride + lh * 512);
     const __nv_bfloat16* w_ptr = is_k ? k_w : q_w;
 
     if (!is_k) {
         float4 g4 = *reinterpret_cast<const float4*>(in_base + 256 + d0);
-        *reinterpret_cast<float4*>(gate_out + ((int64_t)tok * 16 + lh) * 256 + d0) = g4;
+        *reinterpret_cast<float4*>(gate_out + ((int64_t)tok * num_q + lh) * 256 + d0) = g4;
     }
 
     float4 x4 = *reinterpret_cast<const float4*>(in_base + d0);
@@ -4430,17 +4652,20 @@ __global__ void ppu_qk_fp8_warp_decode_kernel(
     #pragma unroll
     for (int i = 0; i < 8; ++i) nf[i] = __bfloat162float(__float2bfloat16(xf[i] * inv_rms * wf[i]));
 
+    const int rot_lanes = rotary_dim >> 3;
+    const int half_lanes = rot_lanes >> 1;
+    const int half_rot = rotary_dim >> 1;
     float partner[8];
     #pragma unroll
-    for (int i = 0; i < 8; ++i) partner[i] = __shfl_xor_sync(0xffffffff, nf[i], 4);
-    if (lane < 8) {
-        const int r0 = (lane & 3) * 8;
-        const bool is_hi = (lane >= 4);
+    for (int i = 0; i < 8; ++i) partner[i] = __shfl_xor_sync(0xffffffff, nf[i], half_lanes);
+    if (lane < rot_lanes) {
+        const int r0 = (lane & (half_lanes - 1)) * 8;
+        const bool is_hi = (lane >= half_lanes);
         if (axis_map == nullptr) {
             const CsT* cs = cos_sin_cache + static_cast<int64_t>(positions[tok]) * cs_stride;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                float c = load_cs_f32(cs, r0 + i), s = load_cs_f32(cs, 32 + r0 + i);
+                float c = load_cs_f32(cs, r0 + i), s = load_cs_f32(cs, half_rot + r0 + i);
                 nf[i] = __bfloat162float(__float2bfloat16(is_hi ? (nf[i] * c + partner[i] * s) : (nf[i] * c - partner[i] * s)));
             }
         } else {
@@ -4449,7 +4674,7 @@ __global__ void ppu_qk_fp8_warp_decode_kernel(
                 int r = r0 + i;
                 int64_t pos = static_cast<int64_t>(positions[(int64_t)axis_map[r] * pos_row_stride + tok]);
                 const CsT* cs = cos_sin_cache + pos * cs_stride;
-                float c = load_cs_f32(cs, r), s = load_cs_f32(cs, 32 + r);
+                float c = load_cs_f32(cs, r), s = load_cs_f32(cs, half_rot + r);
                 nf[i] = __bfloat162float(__float2bfloat16(is_hi ? (nf[i] * c + partner[i] * s) : (nf[i] * c - partner[i] * s)));
             }
         }
@@ -4464,7 +4689,7 @@ __global__ void ppu_qk_fp8_warp_decode_kernel(
         const int64_t slot = static_cast<int64_t>(loc[tok]);
         if (slot >= 0) *reinterpret_cast<uint2*>(k_cache + slot * kv_slot_stride + lh * 256 + d0) = *reinterpret_cast<uint2*>(pk);
     } else {
-        *reinterpret_cast<uint2*>(q_fp8 + ((int64_t)tok * 16 + lh) * 256 + d0) = *reinterpret_cast<uint2*>(pk);
+        *reinterpret_cast<uint2*>(q_fp8 + ((int64_t)tok * num_q + lh) * 256 + d0) = *reinterpret_cast<uint2*>(pk);
     }
 }
 
@@ -4473,17 +4698,19 @@ static void dispatch_qk_fp8_warp(
     torch::Tensor qkv, torch::Tensor q_w, torch::Tensor k_w,
     torch::Tensor cos_sin, torch::Tensor pos, const int32_t* axis_ptr, int64_t pos_row_stride,
     torch::Tensor loc, torch::Tensor q_fp8, torch::Tensor gate_out,
-    torch::Tensor k_cache, torch::Tensor v_cache, float eps
+    torch::Tensor k_cache, torch::Tensor v_cache, float eps, int rotary_dim
 ) {
     int B = (int)qkv.size(0);
-    int grid = (B * 20 + 3) / 4;
+    int num_q = (int)q_fp8.size(1);
+    int num_kv = (int)k_cache.size(1);
+    int grid = (B * (num_q + 2 * num_kv) + 3) / 4;
     ppu_qk_fp8_warp_decode_kernel<CsT, PosT, LocT><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
         (const __nv_bfloat16*)qkv.data_ptr(), (const __nv_bfloat16*)q_w.data_ptr(),
         (const __nv_bfloat16*)k_w.data_ptr(), (const CsT*)cos_sin.data_ptr(),
         pos.data_ptr<PosT>(), axis_ptr, loc.data_ptr<LocT>(),
         (uint8_t*)q_fp8.data_ptr(), (__nv_bfloat16*)gate_out.data_ptr(),
         (uint8_t*)k_cache.data_ptr(), (uint8_t*)v_cache.data_ptr(),
-        B, qkv.stride(0), cos_sin.stride(0), pos_row_stride, k_cache.stride(0), eps
+        B, num_q, num_kv, rotary_dim, qkv.stride(0), cos_sin.stride(0), pos_row_stride, k_cache.stride(0), eps
     );
 }
 
@@ -4491,23 +4718,24 @@ void qk_norm_rope_gate_fp8_warp_cuda(
     torch::Tensor qkv, torch::Tensor q_w, torch::Tensor k_w,
     torch::Tensor cos_sin, torch::Tensor pos, c10::optional<torch::Tensor> axis_map,
     torch::Tensor loc, torch::Tensor q_fp8, torch::Tensor gate_out,
-    torch::Tensor k_cache, torch::Tensor v_cache, double eps
+    torch::Tensor k_cache, torch::Tensor v_cache, double eps, int64_t rotary_dim
 ) {
     bool cs_f32 = (cos_sin.scalar_type() == torch::kFloat32);
     bool pos_i64 = (pos.scalar_type() == torch::kInt64);
     bool loc_i64 = (loc.scalar_type() == torch::kInt64);
     const int32_t* axis_ptr = (axis_map.has_value() && axis_map->defined()) ? axis_map->data_ptr<int32_t>() : nullptr;
     int64_t pos_row_stride = (pos.dim() == 2) ? pos.stride(0) : 0;
+    int rd = (int)rotary_dim;
     if (cs_f32) {
-        if (pos_i64 && loc_i64) dispatch_qk_fp8_warp<float, int64_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
-        else if (pos_i64 && !loc_i64) dispatch_qk_fp8_warp<float, int64_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
-        else if (!pos_i64 && loc_i64) dispatch_qk_fp8_warp<float, int32_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
-        else dispatch_qk_fp8_warp<float, int32_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
+        if (pos_i64 && loc_i64) dispatch_qk_fp8_warp<float, int64_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
+        else if (pos_i64 && !loc_i64) dispatch_qk_fp8_warp<float, int64_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
+        else if (!pos_i64 && loc_i64) dispatch_qk_fp8_warp<float, int32_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
+        else dispatch_qk_fp8_warp<float, int32_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
     } else {
-        if (pos_i64 && loc_i64) dispatch_qk_fp8_warp<__nv_bfloat16, int64_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
-        else if (pos_i64 && !loc_i64) dispatch_qk_fp8_warp<__nv_bfloat16, int64_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
-        else if (!pos_i64 && loc_i64) dispatch_qk_fp8_warp<__nv_bfloat16, int32_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
-        else dispatch_qk_fp8_warp<__nv_bfloat16, int32_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps);
+        if (pos_i64 && loc_i64) dispatch_qk_fp8_warp<__nv_bfloat16, int64_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
+        else if (pos_i64 && !loc_i64) dispatch_qk_fp8_warp<__nv_bfloat16, int64_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
+        else if (!pos_i64 && loc_i64) dispatch_qk_fp8_warp<__nv_bfloat16, int32_t, int64_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
+        else dispatch_qk_fp8_warp<__nv_bfloat16, int32_t, int32_t>(qkv,q_w,k_w,cos_sin,pos,axis_ptr,pos_row_stride,loc,q_fp8,gate_out,k_cache,v_cache,(float)eps,rd);
     }
 }
 
@@ -4778,6 +5006,182 @@ void causal_conv1d_split_l2norm_prefill_cuda(
         tot_heads, half_heads, (float)eps);
 }
 
+// ============================================================================
+// Generic FusedAddRMSNorm (supports both standard RMSNorm & GemmaRMSNorm (+1))
+// Works for any hidden_size H % 8 == 0, 256 <= H <= 16384.
+// ============================================================================
+template <bool ADD_ONE>
+__global__ void ppu_fused_add_rmsnorm_4096_kernel(
+    __nv_bfloat16* __restrict__ hidden,
+    __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ weight,
+    float eps
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    float4* h_ptr = reinterpret_cast<float4*>(hidden + (int64_t)row * 4096);
+    float4* r_ptr = reinterpret_cast<float4*>(residual + (int64_t)row * 4096);
+    const float4* w_ptr = reinterpret_cast<const float4*>(weight);
+
+    float sum_f[16];
+    float4 w4_arr[2];
+    float sq = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 256;
+        float4 h4 = h_ptr[idx];
+        float4 r4 = r_ptr[idx];
+        w4_arr[p] = w_ptr[idx];
+        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&h4);
+        __nv_bfloat162* r2 = reinterpret_cast<__nv_bfloat162*>(&r4);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 hf = __bfloat1622float2(h2[j]);
+            float2 rf = __bfloat1622float2(r2[j]);
+            __nv_bfloat162 s2 = __floats2bfloat162_rn(hf.x + rf.x, hf.y + rf.y);
+            r2[j] = s2;
+            float2 sf = __bfloat1622float2(s2);
+            sum_f[p * 8 + 2 * j]     = sf.x;
+            sum_f[p * 8 + 2 * j + 1] = sf.y;
+            sq = fmaf(sf.x, sf.x, sq);
+            sq = fmaf(sf.y, sf.y, sq);
+        }
+        r_ptr[idx] = r4;
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) sq += __shfl_down_sync(0xffffffff, sq, offset);
+    __shared__ float smem[8];
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) smem[warp_id] = sq;
+    __syncthreads();
+    if (warp_id == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) v += __shfl_down_sync(0xffffffff, v, offset);
+        if (lane == 0) smem[0] = rsqrtf(v * (1.0f / 4096.0f) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = smem[0];
+
+    #pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 256;
+        float4 out4;
+        __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out4);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w4_arr[p]);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 wf = __bfloat1622float2(w2[j]);
+            float wx = ADD_ONE ? (1.0f + wf.x) : wf.x;
+            float wy = ADD_ONE ? (1.0f + wf.y) : wf.y;
+            o2[j] = __floats2bfloat162_rn(
+                sum_f[p * 8 + 2 * j] * inv_rms * wx,
+                sum_f[p * 8 + 2 * j + 1] * inv_rms * wy
+            );
+        }
+        h_ptr[idx] = out4;
+    }
+}
+
+template <bool ADD_ONE>
+__global__ void ppu_fused_add_rmsnorm_generic_kernel(
+    __nv_bfloat16* __restrict__ hidden,
+    __nv_bfloat16* __restrict__ residual,
+    const __nv_bfloat16* __restrict__ weight,
+    int H, float eps
+) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int nvec = H >> 3;
+    float4* h_ptr = reinterpret_cast<float4*>(hidden + (int64_t)row * H);
+    float4* r_ptr = reinterpret_cast<float4*>(residual + (int64_t)row * H);
+    const float4* w_ptr = reinterpret_cast<const float4*>(weight);
+
+    float sq = 0.0f;
+    for (int idx = tid; idx < nvec; idx += 256) {
+        float4 h4 = h_ptr[idx];
+        float4 r4 = r_ptr[idx];
+        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&h4);
+        __nv_bfloat162* r2 = reinterpret_cast<__nv_bfloat162*>(&r4);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 hf = __bfloat1622float2(h2[j]);
+            float2 rf = __bfloat1622float2(r2[j]);
+            __nv_bfloat162 s2 = __floats2bfloat162_rn(hf.x + rf.x, hf.y + rf.y);
+            r2[j] = s2;
+            float2 sf = __bfloat1622float2(s2);
+            sq = fmaf(sf.x, sf.x, sq);
+            sq = fmaf(sf.y, sf.y, sq);
+        }
+        r_ptr[idx] = r4;
+    }
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) sq += __shfl_down_sync(0xffffffff, sq, offset);
+    __shared__ float smem[8];
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) smem[warp_id] = sq;
+    __syncthreads();
+    if (warp_id == 0) {
+        float v = (lane < 8) ? smem[lane] : 0.0f;
+        #pragma unroll
+        for (int offset = 4; offset > 0; offset >>= 1) v += __shfl_down_sync(0xffffffff, v, offset);
+        if (lane == 0) smem[0] = rsqrtf(v / static_cast<float>(H) + eps);
+    }
+    __syncthreads();
+    const float inv_rms = smem[0];
+
+    for (int idx = tid; idx < nvec; idx += 256) {
+        float4 r4 = r_ptr[idx];
+        float4 w4 = w_ptr[idx];
+        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&r4);
+        const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&w4);
+        float4 out4;
+        __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out4);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 sf = __bfloat1622float2(r2[j]);
+            float2 wf = __bfloat1622float2(w2[j]);
+            float wx = ADD_ONE ? (1.0f + wf.x) : wf.x;
+            float wy = ADD_ONE ? (1.0f + wf.y) : wf.y;
+            o2[j] = __floats2bfloat162_rn(sf.x * inv_rms * wx, sf.y * inv_rms * wy);
+        }
+        h_ptr[idx] = out4;
+    }
+}
+
+void fused_add_rmsnorm_generic_cuda(
+    torch::Tensor hidden, torch::Tensor residual, torch::Tensor weight, double eps, bool add_one
+) {
+    int M = (int)hidden.size(0);
+    int H = (int)hidden.size(1);
+    auto st = at::cuda::getCurrentCUDAStream();
+    if (H == 4096) {
+        if (add_one) {
+            ppu_fused_add_rmsnorm_4096_kernel<true><<<M, 256, 0, st>>>(
+                (__nv_bfloat16*)hidden.data_ptr(), (__nv_bfloat16*)residual.data_ptr(),
+                (const __nv_bfloat16*)weight.data_ptr(), (float)eps);
+        } else {
+            ppu_fused_add_rmsnorm_4096_kernel<false><<<M, 256, 0, st>>>(
+                (__nv_bfloat16*)hidden.data_ptr(), (__nv_bfloat16*)residual.data_ptr(),
+                (const __nv_bfloat16*)weight.data_ptr(), (float)eps);
+        }
+    } else {
+        if (add_one) {
+            ppu_fused_add_rmsnorm_generic_kernel<true><<<M, 256, 0, st>>>(
+                (__nv_bfloat16*)hidden.data_ptr(), (__nv_bfloat16*)residual.data_ptr(),
+                (const __nv_bfloat16*)weight.data_ptr(), H, (float)eps);
+        } else {
+            ppu_fused_add_rmsnorm_generic_kernel<false><<<M, 256, 0, st>>>(
+                (__nv_bfloat16*)hidden.data_ptr(), (__nv_bfloat16*)residual.data_ptr(),
+                (const __nv_bfloat16*)weight.data_ptr(), H, (float)eps);
+        }
+    }
+}
+
 """
 
 _CPP_DECLS = """
@@ -4809,11 +5213,12 @@ void causal_conv1d_prefill_chunk_cuda(torch::Tensor, torch::Tensor, torch::Tenso
 void aiu_mega_gate_align_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor);
 void se13_silu_cutefree_cuda(torch::Tensor, torch::Tensor, torch::Tensor);
 void gdn_3in1_vec8_s3_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, double, double);
-void qk_norm_rope_gate_bf16_warp_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor, torch::Tensor, double);
-void qk_norm_rope_gate_fp8_warp_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, double);
+void qk_norm_rope_gate_bf16_warp_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor, torch::Tensor, double, int64_t);
+void qk_norm_rope_gate_fp8_warp_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, c10::optional<torch::Tensor>, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, double, int64_t);
 void sigmoid_mul_inplace_vec8_cuda(torch::Tensor, torch::Tensor);
 void rmsnorm_gated_128_prefill_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, double);
 void causal_conv1d_split_l2norm_prefill_cuda(torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, int64_t, int64_t, double);
+void fused_add_rmsnorm_generic_cuda(torch::Tensor, torch::Tensor, torch::Tensor, double, bool);
 """
 
 _MOD = None
@@ -4979,6 +5384,7 @@ def _get_mod():
                             "sigmoid_mul_inplace_vec8_cuda",
                             "rmsnorm_gated_128_prefill_cuda",
                             "causal_conv1d_split_l2norm_prefill_cuda",
+                            "fused_add_rmsnorm_generic_cuda",
                         ],
                         extra_include_paths=_find_deep_gemm_includes(),
                         extra_cuda_cflags=["-O3", "--use_fast_math", "-std=c++17"],
@@ -5138,38 +5544,58 @@ def try_ppu_gdn_3in1_decode(
     mod = _get_mod()
     if mod is None:
         return None
-    B = qkvz.shape[0]
+    if (
+        qkvz.ndim != 2
+        or ba.ndim != 2
+        or conv_state.ndim != 3
+        or conv_w.ndim != 2
+        or ssm_states.ndim != 4
+    ):
+        return None
+    B = int(qkvz.shape[0])
+    HV = int(ssm_states.shape[1])
     if (
         B < 1
-        or B > 256
-        or qkvz.ndim != 2
-        or ba.ndim != 2
-        or qkvz.shape[1] != 12288
-        or ba.shape[1] != 64
+        or HV < 1
+        or int(ssm_states.shape[2]) != 128
+        or int(ssm_states.shape[3]) != 128
+        or int(qkvz.shape[1]) % 128 != 0
+    ):
+        return None
+    rem = int(qkvz.shape[1]) // 128 - 2 * HV
+    if rem <= 0 or (rem & 1) != 0:
+        return None
+    H = rem // 2
+    if H < 1 or (HV % H) != 0:
+        return None
+    conv_dim = (2 * H + HV) * 128
+    if (
+        int(ba.shape[0]) != B
+        or int(ba.shape[1]) != 2 * HV
         or qkvz.stride(1) != 1
         or ba.stride(1) != 1
         or qkvz.dtype != torch.bfloat16
         or ba.dtype != torch.bfloat16
         or conv_state.dtype != torch.bfloat16
         or conv_w.dtype != torch.bfloat16
-        or conv_w.shape != (8192, 4)
-        or conv_state.shape[1] != 8192
-        or conv_state.shape[2] < 3
+        or tuple(conv_w.shape) != (conv_dim, 4)
+        or int(conv_state.shape[1]) != conv_dim
+        or int(conv_state.shape[2]) < 3
         or ssm_states.dtype != torch.float32
-        or ssm_states.shape[-3:] != (32, 128, 128)
         or ssm_states.stride(-1) != 1
         or A_log.dtype != torch.float32
         or dt_bias.dtype != torch.bfloat16
         or norm_w.dtype != torch.bfloat16
-        or norm_w.shape != (128,)
+        or tuple(norm_w.shape) != (128,)
         or cache_indices.dtype not in (torch.int32, torch.int64)
         or not cache_indices.is_contiguous()
         or (conv_b is not None and (conv_b.dtype != torch.bfloat16 or not conv_b.is_contiguous()))
     ):
         return None
-    # Wave 25: Vectorized 3xfloat4 Conv1d + GDN FP32 + RMSNormGated128 for B=8..256
+    # Vectorized 3xfloat4 Conv1d + GDN FP32 + RMSNormGated128 fast path for G=2 (HV == 2*H)
     if (
-        B >= 8
+        HV == 2 * H
+        and B * H >= 128
         and conv_b is None
         and (qkvz.stride(0) & 7) == 0
         and (qkvz.data_ptr() & 15) == 0
@@ -5179,15 +5605,13 @@ def try_ppu_gdn_3in1_decode(
         and conv_state.stride(2) == 1
         and (conv_state.stride(0) & 7) == 0
     ):
-        out = torch.empty((B, 32, 128), dtype=torch.bfloat16, device=qkvz.device)
+        out = torch.empty((B, HV, 128), dtype=torch.bfloat16, device=qkvz.device)
         mod.gdn_3in1_vec8_s3_cuda(
             qkvz, ba, conv_state, conv_w, A_log, dt_bias, norm_w,
             out, ssm_states, cache_indices, float(scale), float(eps)
         )
         return out
-    if B > 12:
-        return None
-    out = torch.empty((B, 32, 128), dtype=torch.bfloat16, device=qkvz.device)
+    out = torch.empty((B, HV, 128), dtype=torch.bfloat16, device=qkvz.device)
     mod.gdn_3in1_decode_cuda(
         qkvz, ba, conv_state, conv_w, conv_b, A_log, dt_bias, norm_w,
         out, ssm_states, cache_indices, float(scale), float(eps)
@@ -5486,6 +5910,37 @@ def try_ppu_gemma_fused_add_rmsnorm(
     return True
 
 
+def try_ppu_fused_add_rmsnorm(
+    hidden: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    add_one: bool = False,
+) -> bool:
+    if (
+        hidden.ndim != 2
+        or hidden.shape[0] < 1
+        or hidden.shape != residual.shape
+        or hidden.shape[1] < 64
+        or (hidden.shape[1] & 7) != 0
+        or weight.ndim != 1
+        or weight.shape[0] != hidden.shape[1]
+        or hidden.dtype != torch.bfloat16
+        or residual.dtype != torch.bfloat16
+        or weight.dtype != torch.bfloat16
+        or not (hidden.is_contiguous() and residual.is_contiguous() and weight.is_contiguous())
+    ):
+        return False
+    mod = _get_mod()
+    if mod is None:
+        return False
+    if add_one and hidden.shape[1] == 2048:
+        mod.gemma_fused_add_rmsnorm_2048_cuda(hidden, residual, weight, float(eps))
+        return True
+    mod.fused_add_rmsnorm_generic_cuda(hidden, residual, weight, float(eps), bool(add_one))
+    return True
+
+
 def try_ppu_rmsnorm_gated_128(
     x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> Optional[torch.Tensor]:
@@ -5552,12 +6007,19 @@ def try_ppu_qk_norm_rope_gate_fp8_store_kv(
     v_cache: torch.Tensor,
     eps: float,
     mrope_axis_map_i32: Optional[torch.Tensor] = None,
+    num_q: int = 16,
+    num_kv: int = 2,
+    rotary_dim: int = 64,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    expected_qkv_dim = (num_q * 2 + num_kv * 2) * 256
+    half_rot = rotary_dim // 2
     if (
-        qkv.ndim != 2
+        num_q < 1
+        or num_kv < 1
+        or rotary_dim not in (64, 128, 256)
+        or qkv.ndim != 2
         or qkv.shape[0] < 1
-        or qkv.shape[0] > 256
-        or qkv.shape[1] != 9216
+        or qkv.shape[1] != expected_qkv_dim
         or qkv.dtype != torch.bfloat16
         or qkv.stride(1) != 1
         or q_w.shape != (256,)
@@ -5565,19 +6027,19 @@ def try_ppu_qk_norm_rope_gate_fp8_store_kv(
         or q_w.dtype != torch.bfloat16
         or k_w.dtype != torch.bfloat16
         or cos_sin_cache.ndim != 2
-        or cos_sin_cache.shape[1] < 64
+        or cos_sin_cache.shape[1] < rotary_dim
         or cos_sin_cache.dtype not in (torch.float32, torch.bfloat16)
         or cos_sin_cache.stride(1) != 1
         or positions.ndim not in (1, 2)
-        or (positions.ndim == 2 and (positions.shape[0] != 3 or positions.stride(1) != 1 or mrope_axis_map_i32 is None or mrope_axis_map_i32.shape != (32,) or mrope_axis_map_i32.dtype != torch.int32 or not mrope_axis_map_i32.is_contiguous()))
+        or (positions.ndim == 2 and (positions.shape[0] != 3 or positions.stride(1) != 1 or mrope_axis_map_i32 is None or mrope_axis_map_i32.shape != (half_rot,) or mrope_axis_map_i32.dtype != torch.int32 or not mrope_axis_map_i32.is_contiguous()))
         or (positions.ndim == 1 and not positions.is_contiguous())
         or positions.dtype not in (torch.int32, torch.int64)
         or loc.ndim != 1
         or loc.dtype not in (torch.int32, torch.int64)
         or k_cache.ndim != 3
         or v_cache.ndim != 3
-        or k_cache.shape[1:] != (2, 256)
-        or v_cache.shape[1:] != (2, 256)
+        or k_cache.shape[1:] != (num_kv, 256)
+        or v_cache.shape[1:] != (num_kv, 256)
         or k_cache.dtype != torch.float8_e4m3fn
         or v_cache.dtype != torch.float8_e4m3fn
         or not (
@@ -5589,17 +6051,24 @@ def try_ppu_qk_norm_rope_gate_fp8_store_kv(
         )
     ):
         return None
+    aligned = (
+        (qkv.stride(0) & 7) == 0
+        and (qkv.data_ptr() & 15) == 0
+        and (k_cache.stride(0) & 7) == 0
+    )
+    if not aligned and (num_q != 16 or num_kv != 2 or rotary_dim != 64):
+        return None
     mod = _get_mod()
     if mod is None:
         return None
     B = qkv.shape[0]
-    q_fp8 = torch.empty((B, 16, 256), dtype=torch.float8_e4m3fn, device=qkv.device)
-    gate_out = torch.empty((B, 16, 256), dtype=torch.bfloat16, device=qkv.device)
+    q_fp8 = torch.empty((B, num_q, 256), dtype=torch.float8_e4m3fn, device=qkv.device)
+    gate_out = torch.empty((B, num_q, 256), dtype=torch.bfloat16, device=qkv.device)
     _ax = mrope_axis_map_i32 if positions.ndim == 2 else None
-    if (qkv.stride(0) & 7) == 0 and (qkv.data_ptr() & 15) == 0 and (k_cache.stride(0) & 7) == 0:
+    if aligned:
         mod.qk_norm_rope_gate_fp8_warp_cuda(
             qkv, q_w, k_w, cos_sin_cache, positions, _ax, loc,
-            q_fp8, gate_out, k_cache, v_cache, float(eps)
+            q_fp8, gate_out, k_cache, v_cache, float(eps), int(rotary_dim)
         )
     else:
         mod.qk_norm_rope_gate_fp8_store_kv_cuda(
@@ -5617,11 +6086,19 @@ def try_ppu_qk_norm_rope_gate_bf16(
     positions: torch.Tensor,
     eps: float,
     mrope_axis_map_i32: Optional[torch.Tensor] = None,
+    num_q: int = 16,
+    num_kv: int = 2,
+    rotary_dim: int = 64,
 ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    expected_qkv_dim = (num_q * 2 + num_kv * 2) * 256
+    half_rot = rotary_dim // 2
     if (
-        qkv.ndim != 2
+        num_q < 1
+        or num_kv < 1
+        or rotary_dim not in (64, 128, 256)
+        or qkv.ndim != 2
         or qkv.shape[0] < 1
-        or qkv.shape[1] != 9216
+        or qkv.shape[1] != expected_qkv_dim
         or qkv.dtype != torch.bfloat16
         or qkv.stride(1) != 1
         or (qkv.stride(0) & 7) != 0
@@ -5633,11 +6110,11 @@ def try_ppu_qk_norm_rope_gate_bf16(
         or not q_w.is_contiguous()
         or not k_w.is_contiguous()
         or cos_sin_cache.ndim != 2
-        or cos_sin_cache.shape[1] < 64
+        or cos_sin_cache.shape[1] < rotary_dim
         or cos_sin_cache.dtype not in (torch.float32, torch.bfloat16)
         or cos_sin_cache.stride(1) != 1
         or positions.ndim not in (1, 2)
-        or (positions.ndim == 2 and (positions.shape[0] != 3 or positions.stride(1) != 1 or mrope_axis_map_i32 is None or mrope_axis_map_i32.shape != (32,) or mrope_axis_map_i32.dtype != torch.int32 or not mrope_axis_map_i32.is_contiguous()))
+        or (positions.ndim == 2 and (positions.shape[0] != 3 or positions.stride(1) != 1 or mrope_axis_map_i32 is None or mrope_axis_map_i32.shape != (half_rot,) or mrope_axis_map_i32.dtype != torch.int32 or not mrope_axis_map_i32.is_contiguous()))
         or (positions.ndim == 1 and not positions.is_contiguous())
         or positions.dtype not in (torch.int32, torch.int64)
     ):
@@ -5646,12 +6123,12 @@ def try_ppu_qk_norm_rope_gate_bf16(
     if mod is None:
         return None
     B = qkv.shape[0]
-    q_out = torch.empty((B, 16, 256), dtype=torch.bfloat16, device=qkv.device)
-    k_out = torch.empty((B, 2, 256), dtype=torch.bfloat16, device=qkv.device)
-    gate_out = torch.empty((B, 16, 256), dtype=torch.bfloat16, device=qkv.device)
+    q_out = torch.empty((B, num_q, 256), dtype=torch.bfloat16, device=qkv.device)
+    k_out = torch.empty((B, num_kv, 256), dtype=torch.bfloat16, device=qkv.device)
+    gate_out = torch.empty((B, num_q, 256), dtype=torch.bfloat16, device=qkv.device)
     _ax = mrope_axis_map_i32 if positions.ndim == 2 else None
     mod.qk_norm_rope_gate_bf16_warp_cuda(
-        qkv, q_w, k_w, cos_sin_cache, positions, _ax, q_out, k_out, gate_out, float(eps)
+        qkv, q_w, k_w, cos_sin_cache, positions, _ax, q_out, k_out, gate_out, float(eps), int(rotary_dim)
     )
     return q_out, k_out, gate_out
 

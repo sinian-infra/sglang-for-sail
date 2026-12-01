@@ -1268,12 +1268,30 @@ class LogitsProcessor(nn.Module):
                         _ppu_bf16_dense_enabled,
                         _ppu_bf16_dense_linear,
                     )
-                    if _ppu_bf16_dense_enabled() and _is_k_major_bf16_dense(
-                        x_lm, lm_head.weight, None
+                    _lm_done = False
+                    if (
+                        1 <= x_lm.shape[0] <= 64
+                        and lm_head.weight.shape[1] >= 2560
+                        and _ppu_bf16_dense_enabled()
                     ):
-                        logits = _ppu_bf16_dense_linear(x_lm, lm_head.weight)
-                    else:
-                        logits = torch.matmul(x_lm, lm_head.weight.T)
+                        from sglang.kernels.ops.ppu_12bit_kernels import (
+                            try_ppu_12bit_dense,
+                        )
+                        _out_lm12 = torch.empty(
+                            (x_lm.shape[0], lm_head.weight.shape[0]),
+                            dtype=torch.bfloat16,
+                            device=x_lm.device,
+                        )
+                        if try_ppu_12bit_dense(x_lm, lm_head.weight, _out_lm12):
+                            logits = _out_lm12
+                            _lm_done = True
+                    if not _lm_done:
+                        if _ppu_bf16_dense_enabled() and _is_k_major_bf16_dense(
+                            x_lm, lm_head.weight, None
+                        ):
+                            logits = _ppu_bf16_dense_linear(x_lm, lm_head.weight)
+                        else:
+                            logits = torch.matmul(x_lm, lm_head.weight.T)
                 else:
                     logits = torch.matmul(x_lm, lm_head.weight.T)
         else:
