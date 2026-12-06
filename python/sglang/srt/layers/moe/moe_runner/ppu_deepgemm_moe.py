@@ -1528,6 +1528,29 @@ def deep_moe_impl_fused(
         if down_k_pad:
             a = torch.nn.functional.pad(a, (0, down_k_pad))
     elif (
+        activation == "situ"
+        and use_mxfp4
+    ):
+        from sglang.kernels.ops.ppu_kimi_k3_kernels import (
+            try_situ_and_mul_post_quant_mxfp4_ppu,
+        )
+
+        _res = try_situ_and_mul_post_quant_mxfp4_ppu(
+            out1,
+            beta=gemm1_alpha if gemm1_alpha is not None else 4.0,
+            linear_beta=gemm1_limit,
+        )
+        if _res is not None:
+            a, a_scale = _res
+        else:
+            out2 = situ_and_mul(
+                out1,
+                None,
+                gemm1_alpha if gemm1_alpha is not None else 4.0,
+                gemm1_limit,
+            )
+            a, a_scale = downcast_to_mxfp4(out2, axis=1)
+    elif (
         activation != "situ"
         and gemm1_alpha is None
         and gemm1_limit is None

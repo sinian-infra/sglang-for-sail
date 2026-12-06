@@ -1819,6 +1819,44 @@ class GroupCoordinator:
         # Thus the net performance gain justifies this approach.
 
         send_func = torch.distributed.isend if async_send else torch.distributed.send
+
+        # Fast-path: pack >=2 non-empty GPU tensors of identical dtype into ONE
+        # contiguous send/all_gather (e.g. Kimi-K3 hidden_states + attn_res_bank).
+        _pack_eligible = (
+            len(tensor_list) >= 2
+            and all(
+                not t.is_cpu
+                and t.numel() > 0
+                and t.dtype == tensor_list[0].dtype
+                and t.device == tensor_list[0].device
+                and (
+                    all_gather_group is None
+                    or t.numel() % all_gather_size == 0
+                )
+                for t in tensor_list
+            )
+        )
+        if _pack_eligible:
+            packed_meta = [
+                ("__pp_packed_v1__", True),
+                *metadata_list,
+            ]
+            p2p_works = self.send_object(packed_meta, dst=dst, async_send=async_send)
+            slices = []
+            for tensor in tensor_list:
+                if all_gather_group is not None:
+                    slices.append(
+                        tensor.contiguous()
+                        .reshape(all_gather_size, -1)[all_gather_rank]
+                    )
+                else:
+                    slices.append(tensor.contiguous().view(-1))
+            packed = torch.cat(slices, dim=0)
+            work = send_func(packed, self.ranks[dst], group=group)
+            if async_send:
+                p2p_works.append(P2PWork(work, packed))
+            return p2p_works
+
         p2p_works = self.send_object(metadata_list, dst=dst, async_send=async_send)
 
         for tensor in tensor_list:
@@ -1862,6 +1900,52 @@ class GroupCoordinator:
 
         recv_metadata_list = self.recv_object(src=src)
         tensor_dict: Dict[str, Any] = {}
+        if (
+            recv_metadata_list
+            and recv_metadata_list[0][0] == "__pp_packed_v1__"
+        ):
+            meta_items = recv_metadata_list[1:]
+            t_entries = []
+            for key, value in meta_items:
+                if isinstance(value, TensorMetadata):
+                    t_entries.append((key, value))
+                else:
+                    tensor_dict[key] = value
+            dtype = t_entries[0][1].dtype
+            device = t_entries[0][1].device
+            slice_lens = []
+            for _, val in t_entries:
+                numel = 1
+                for s in val.size:
+                    numel *= s
+                slice_lens.append(
+                    numel // all_gather_size if all_gather_group is not None else numel
+                )
+            total_slice = sum(slice_lens)
+            packed = torch.empty((total_slice,), dtype=dtype, device=device)
+            work = torch.distributed.irecv(
+                packed, src=self.ranks[src], group=group
+            )
+            work.wait()
+            if all_gather_group is not None:
+                gathered = all_gather_group.all_gather(packed, dim=0).view(
+                    all_gather_size, total_slice
+                )
+                offset = 0
+                for (key, val), slen in zip(t_entries, slice_lens):
+                    tensor_dict[key] = (
+                        gathered[:, offset : offset + slen]
+                        .contiguous()
+                        .view(val.size)
+                    )
+                    offset += slen
+            else:
+                offset = 0
+                for (key, val), slen in zip(t_entries, slice_lens):
+                    tensor_dict[key] = packed[offset : offset + slen].view(val.size)
+                    offset += slen
+            return tensor_dict
+
         for key, value in recv_metadata_list:
             if isinstance(value, TensorMetadata):
                 tensor = torch.empty(value.size, dtype=value.dtype, device=value.device)

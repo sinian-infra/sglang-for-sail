@@ -2016,6 +2016,18 @@ def ep_gather(
 ):
     num_tokens = output_tensor.shape[0]
     hidden_size = input_tensor.shape[1]
+    if _is_sail and (hidden_size > 2048 or num_tokens > 64):
+        from sglang.kernels.ops.ppu_kimi_k3_kernels import try_ep_gather_ppu
+
+        if try_ep_gather_ppu(
+            input_tensor,
+            recv_topk_ids,
+            recv_topk_weight,
+            input_index,
+            output_tensor,
+            routed_scaling_factor,
+        ):
+            return
     topk_num = recv_topk_ids.shape[1]
     if (
         num_tokens > 0

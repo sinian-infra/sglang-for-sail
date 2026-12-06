@@ -232,7 +232,32 @@ def _k3_bf16_gemm(
             (x.shape[0], weight.shape[0]), dtype=out_dtype, device=x.device
         )
     if x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
-        from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
+        from sglang.srt.layers.quantization.unquant import (
+            _is_k_major_bf16_dense,
+            _ppu_bf16_dense_enabled,
+            get_bf16_gemm_backend,
+        )
+
+        if _ppu_bf16_dense_enabled() and _is_k_major_bf16_dense(x, weight, None):
+            from sglang.srt.layers import deep_gemm_wrapper
+
+            m = x.shape[0]
+            if m == 0:
+                res_dtype = out.dtype if out is not None else x.dtype
+                return (
+                    out
+                    if out is not None
+                    else torch.empty((0, weight.shape[0]), dtype=res_dtype, device=x.device)
+                )
+            if out is None:
+                out = torch.empty((m, weight.shape[0]), dtype=x.dtype, device=x.device)
+            if out.is_contiguous():
+                if out.dtype == torch.bfloat16:
+                    deep_gemm_wrapper.gemm_nt_bf16bf16bf16(x, weight, out)
+                    return out
+                if out.dtype == torch.float32:
+                    deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, weight, out)
+                    return out
 
         if get_bf16_gemm_backend().is_cutedsl():
             from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
@@ -396,6 +421,31 @@ def _k3_all_reduce_add(hidden_states, residual, forward_batch):
     return k3_ar_fusion.all_reduce(hidden_states, residual)
 
 
+def _ppu_k3_all_reduce_add(hidden_states, residual, forward_batch):
+    """o_proj's attention-TP sum (+ pending residual add) in PPU intra-node
+    1-shot P2P PUSH kernel for small decode batches (M <= 32, TP=2/4/8)."""
+    from sglang.kernels.ops import ppu_k3_p2p_comm
+
+    if (
+        not ppu_k3_p2p_comm.enabled()
+        or hidden_states.dtype != torch.bfloat16
+        or hidden_states.dim() != 2
+        or hidden_states.shape[0] > ppu_k3_p2p_comm.MAX_P2P_AR_RES_TOKENS
+        or hidden_states.shape[1] % 8 != 0
+        or not hidden_states.is_contiguous()
+        or (
+            residual is not None
+            and (
+                residual.dtype != torch.bfloat16
+                or not residual.is_contiguous()
+                or residual.shape != hidden_states.shape
+            )
+        )
+    ):
+        return None
+    return ppu_k3_p2p_comm.all_reduce_res(hidden_states, residual)
+
+
 def _k3_reduce_scatter_add(hidden_states, residual, forward_batch):
     """o_proj's attention-TP sum onto this rank's slice with the pending
     residual add, in K3's tuned reduce-scatter when it takes the batch."""
@@ -490,6 +540,9 @@ class KimiK3MoE(nn.Module):
         # True when _front_w merges only [gate, routed_expert_down_proj] (the EP
         # a2a pair) rather than the three-way fused-front weight.
         self._front_is_ep_pair = False
+        self._ppu_down_sharded = False
+        self._ppu_up_sharded = False
+        self._ppu_up_local_w: Optional[torch.Tensor] = None
         self.moe_hidden_size = (
             config.routed_expert_hidden_size if self.use_latent_moe else hidden_size
         )
@@ -761,8 +814,62 @@ class KimiK3MoE(nn.Module):
         dtypes = {m.weight.dtype for m in mods}
         if len(dtypes) != 1 or dtypes.pop() not in (torch.bfloat16, torch.float16):
             return
-        self._front_w, self._front_sizes = _merge_weights_as_views(mods)
-        self._front_is_ep_pair = len(mods) == 2
+
+        # PPU-890P lossless TP sharding of replicated latent MoE projections
+        # (down_proj inside _front_w and up_proj) + intra-node P2P IPC init.
+        self._ppu_down_sharded = False
+        self._ppu_up_sharded = False
+        self._ppu_up_local_w = None
+        if (
+            is_sail()
+            and len(mods) == 3
+            and self.tp_size > 1
+            and mods[0].weight.dtype == torch.bfloat16
+        ):
+            from sglang.kernels.ops import ppu_k3_p2p_comm
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            if not is_batch_invariant_mode_enabled() and ppu_k3_p2p_comm.init_for_tp_group(
+                get_parallel().tp_group
+            ):
+                tp_rank = get_parallel().tp_group.rank_in_group
+                down_mod = self.routed_expert_down_proj
+                up_mod = self.routed_expert_up_proj
+                if (
+                    down_mod is not None
+                    and self.moe_hidden_size % (self.tp_size * 8) == 0
+                ):
+                    down_local = self.moe_hidden_size // self.tp_size
+                    r0 = tp_rank * down_local
+                    r1 = r0 + down_local
+                    gu_w = self.shared_experts.gate_up_proj.weight.data
+                    gate_w = self.gate.weight.data
+                    down_slice = down_mod.weight.data[r0:r1]
+                    merged = torch.cat([gu_w, gate_w, down_slice], dim=0).contiguous()
+                    gu_n, gate_n = gu_w.shape[0], gate_w.shape[0]
+                    self.shared_experts.gate_up_proj.weight.data = merged[:gu_n]
+                    self.gate.weight.data = merged[gu_n : gu_n + gate_n]
+                    down_mod.weight.data = merged[gu_n + gate_n :]
+                    self._front_w = merged
+                    self._front_sizes = [gu_n, gate_n, down_local]
+                    self._front_is_ep_pair = False
+                    self._ppu_down_sharded = True
+                if (
+                    up_mod is not None
+                    and isinstance(getattr(up_mod, "weight", None), torch.Tensor)
+                    and up_mod.weight.dtype == torch.bfloat16
+                    and up_mod.weight.is_contiguous()
+                    and up_mod.weight.shape[0] % (self.tp_size * 8) == 0
+                ):
+                    n_local = up_mod.weight.shape[0] // self.tp_size
+                    self._ppu_up_local_w = up_mod.weight.data[
+                        tp_rank * n_local : (tp_rank + 1) * n_local
+                    ]
+                    self._ppu_up_sharded = True
+
+        if not self._ppu_down_sharded:
+            self._front_w, self._front_sizes = _merge_weights_as_views(mods)
+            self._front_is_ep_pair = len(mods) == 2
         # Invalidate the cached properties.
         for prop in (
             "_eligible_for_fused_front",
@@ -1465,6 +1572,36 @@ class KimiK3MoE(nn.Module):
         gate_up, router_logits, routed_input = torch.split(
             fused, self._front_sizes, dim=-1
         )
+        if self._ppu_down_sharded:
+            from sglang.kernels.ops import ppu_k3_p2p_comm
+
+            m = hidden_states.shape[0]
+            if m == 0:
+                routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
+            elif (
+                m <= ppu_k3_p2p_comm.MAX_P2P_AG_TOKENS
+                and self._front_fp32
+                and ppu_k3_p2p_comm.enabled()
+            ):
+                routed_input = ppu_k3_p2p_comm.all_gather_fp32_to_bf16(
+                    routed_input, self.moe_hidden_size
+                )
+            else:
+                local_bf16 = (
+                    ppu_k3_p2p_comm.strided_fp32_to_bf16_ppu(routed_input)
+                    if routed_input.dtype == torch.float32
+                    else routed_input.contiguous()
+                )
+                ag_buf = torch.empty(
+                    (self.tp_size, m, local_bf16.shape[1]),
+                    dtype=torch.bfloat16,
+                    device=hidden_states.device,
+                )
+                torch.distributed.all_gather_into_tensor(
+                    ag_buf, local_bf16, group=get_parallel().tp_group.device_group
+                )
+                routed_input = ppu_k3_p2p_comm.untranspose_bf16_ppu(ag_buf)
+            return gate_up, router_logits, routed_input
         if hidden_states.shape[0] > 1 and _is_hip and not _aiter_k3_opt:
             router_logits = router_logits.contiguous()
         if self._moe_front_needs_dense_bf16:
@@ -1570,8 +1707,16 @@ class KimiK3MoE(nn.Module):
                     prefix_sum,
                 )
         else:  # single collective over the flat [latent | shared] pair
-            self._forward_shared(gate_up, shared_output)
-            self._forward_routed(hidden_states, router_logits, routed_input, latent)
+            if self.alt_stream is not None and is_sail():
+                current_stream = torch.cuda.current_stream()
+                self.alt_stream.wait_stream(current_stream)
+                with torch.cuda.stream(self.alt_stream):
+                    self._forward_shared(gate_up, shared_output)
+                self._forward_routed(hidden_states, router_logits, routed_input, latent)
+                current_stream.wait_stream(self.alt_stream)
+            else:
+                self._forward_shared(gate_up, shared_output)
+                self._forward_routed(hidden_states, router_logits, routed_input, latent)
             if self.fuse_ar_norm and k3_ar_fusion.enabled():
                 fused_norm = True
                 k3_ar_fusion.all_reduce_norm(
@@ -1581,6 +1726,22 @@ class KimiK3MoE(nn.Module):
                 )
             elif k3_ar_fusion.enabled():
                 k3_ar_fusion.all_reduce(buf)
+            elif is_sail() and self.fuse_ar_norm and buf.dtype == torch.bfloat16:
+                from sglang.kernels.ops import ppu_k3_p2p_comm
+
+                if (
+                    num_tokens <= ppu_k3_p2p_comm.MAX_P2P_AR_NORM_TOKENS
+                    and ppu_k3_p2p_comm.enabled()
+                ):
+                    fused_norm = True
+                    ppu_k3_p2p_comm.all_reduce_norm(
+                        buf,
+                        *self._get_fused_norm_params(),
+                        num_tokens=num_tokens,
+                        latent_dim=self.moe_hidden_size,
+                    )
+                else:
+                    buf = self._reduce_latent_and_shared(buf)
             else:
                 buf = self._reduce_latent_and_shared(buf)
 
@@ -1588,6 +1749,32 @@ class KimiK3MoE(nn.Module):
         shared_output = buf[latent_numel:].view(num_tokens, hidden_size)
         if not fused_norm:
             latent = self._latent_norm(latent)
+
+        if self._ppu_up_sharded and self._ppu_up_local_w is not None:
+            from sglang.kernels.ops import ppu_k3_p2p_comm
+
+            if num_tokens == 0:
+                return hidden_states.new_empty((0, hidden_size))
+            local_up = _k3_bf16_gemm(latent, self._ppu_up_local_w)
+            if (
+                num_tokens <= ppu_k3_p2p_comm.MAX_P2P_AG_TOKENS
+                and ppu_k3_p2p_comm.enabled()
+            ):
+                return ppu_k3_p2p_comm.all_gather_add3(
+                    local_up, shared_output, prefix_sum
+                )
+            ag_buf = torch.empty(
+                (self.tp_size, num_tokens, local_up.shape[1]),
+                dtype=local_up.dtype,
+                device=local_up.device,
+            )
+            torch.distributed.all_gather_into_tensor(
+                ag_buf, local_up, group=get_parallel().tp_group.device_group
+            )
+            return ppu_k3_p2p_comm.untranspose_add3_ppu(
+                ag_buf, shared_output, prefix_sum
+            )
+
         out, _ = self.routed_expert_up_proj(latent)
 
         # prefetch_bc: b and c complete before the norm / up_proj chain
@@ -2275,14 +2462,17 @@ class KimiK3DeltaAttention(nn.Module):
                 from sglang.kernels.ops.gemm import kimi_k3_tiny_gemm as gemm
 
                 if self.use_fused_input_projection:
-                    fused_states = gemm(hidden_states, w)
+                    fused_states = _k3_bf16_gemm(hidden_states, w)
                     qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                     f_a_end = qkvg_end + n_fa
                     qkv = fused_states[..., :qkv_end]
                     g_proj_states = fused_states[..., qkv_end:qkvg_end]
                     f_a = fused_states[..., qkvg_end:f_a_end]
                     beta = fused_states[..., f_a_end : f_a_end + n_b]
-                    forget_gate = gemm(f_a, self._bfa_f_b_w)
+                    if hidden_states.shape[0] <= 64 and f_a.dtype == torch.bfloat16:
+                        forget_gate = _k3_bf16_gemm(f_a.contiguous(), self._bfa_f_b_w)
+                    else:
+                        forget_gate = gemm(f_a, self._bfa_f_b_w)
                     return qkv, beta, forget_gate, g_proj_states
 
                 if (
@@ -2937,6 +3127,16 @@ class KimiK3DecoderLayer(nn.Module):
         attention-TP shard (SP-MoE)."""
         if self.all_reduce_fusion:
             return (ReadoutFusion(SumGroup.ATTN_TP, _k3_all_reduce_add),)
+        if is_sail() and not self._sp_moe and self.use_attn_residuals:
+            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+
+            attn_tp_size = get_parallel().attn_tp_size
+            if (
+                attn_tp_size in (2, 4, 8)
+                and attn_tp_size == get_parallel().tp_size
+                and not is_batch_invariant_mode_enabled()
+            ):
+                return (ReadoutFusion(SumGroup.ATTN_TP, _ppu_k3_all_reduce_add),)
         if self._sp_moe and k3_sp_collective.enabled():
             return (
                 ReadoutFusion(SumGroup.ATTN_TP, _k3_reduce_scatter_add, scatters=True),
@@ -3046,6 +3246,9 @@ class KimiK3LinearModel(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
+        # Kimi-K3.1-Pro requires exact lossless BF16/FP32/MXFP4 math (no 12-bit
+        # weight packing or extra packed-weight VRAM under high mem_fraction_static).
+        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
@@ -3326,6 +3529,9 @@ class KimiK3LinearForCausalLM(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
+        # Kimi-K3.1-Pro requires exact lossless BF16/FP32/MXFP4 math (no 12-bit
+        # weight packing or extra packed-weight VRAM under high mem_fraction_static).
+        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
         self.config = config
         self.quant_config = quant_config
         if quant_config is not None:
@@ -3914,6 +4120,9 @@ class KimiK3ForConditionalGeneration(nn.Module):
         **kwargs,
     ) -> None:
         super().__init__()
+        # Kimi-K3.1-Pro requires exact lossless BF16/FP32/MXFP4 math (no 12-bit
+        # weight packing or extra packed-weight VRAM under high mem_fraction_static).
+        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
         self.config = config
         self.quant_config = quant_config
 

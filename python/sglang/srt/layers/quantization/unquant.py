@@ -171,6 +171,11 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
     # On SM89+ auto mode (when user did not force SGLANG_SAIL_DEEPGEMM_DENSE_BF16=1),
     # keep shape pockets where acblas outperforms DeepGEMM on ZW-M890P.
     if _PPU_BF16_DENSE_DEVICE_SM >= 89 and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+        # Kimi-K3.1-Pro (H=7168): route decode buckets and aligned prefill chunks
+        # to DeepGEMM BF16 automatically without requiring explicit env flags.
+        if k == 7168 or n == 7168:
+            m = x.numel() // x.shape[-1]
+            return m <= 128 or (m % 256 == 0)
         # Restrict auto-mode to verified SM89 BF16 dense shape families so untested
         # model shapes (e.g. K=5120 dense models) stay on upstream acblas with zero JIT warmup tax.
         if k not in (512, 2048, 4096):
@@ -196,7 +201,13 @@ def _is_k_major_bf16_dense(x, weight, bias) -> bool:
             return False
         if k <= 512 and (25 <= m <= 128):
             return False
-    return True
+        return True
+    # Explicit SGLANG_SAIL_DEEPGEMM_DENSE_BF16=1 mode (e.g. Kimi-K3.1-Pro):
+    # Decode (M<=128, fixed CUDA-graph buckets) and aligned prefill chunks
+    # (e.g. M=4096) use DeepGEMM BF16; arbitrary odd prefill tails fall back
+    # to acblas to avoid multi-second per-M JIT stalls in production.
+    m = x.numel() // x.shape[-1]
+    return m <= 128 or (m % 256 == 0)
 
 
 def _ppu_gemm_nt_bf16_fake(A: torch.Tensor, B: torch.Tensor, C: torch.Tensor) -> None:

@@ -350,6 +350,24 @@ def attn_res_fused_sm8x(
     if prefix_sum.shape[0] == 0:
         return torch.empty_like(prefix_sum), prefix_sum
     T, H = prefix_sum.shape
+    if T <= 128:
+        from sglang.srt.utils import is_sail
+
+        if is_sail():
+            from sglang.kernels.ops.ppu_kimi_k3_kernels import try_attn_res_fused_ppu
+
+            res = try_attn_res_fused_ppu(
+                prefix_sum,
+                bank,
+                nvb,
+                cw,
+                out_weight,
+                eps,
+                delta=delta,
+                write_bank_row=write_bank_row,
+            )
+            if res is not None:
+                return res
     out = torch.empty_like(prefix_sum)
     prefix = torch.empty_like(prefix_sum) if delta is not None else prefix_sum
     block_rows = 1 if T >= 256 or nvb <= 1 else 4

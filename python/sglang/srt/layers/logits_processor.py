@@ -1230,12 +1230,42 @@ class LogitsProcessor(nn.Module):
             if use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
-                logits = torch.mm(
-                    hidden_states,
-                    lm_head.weight.T,
-                    out_dtype=torch.float32,
-                    out=out,
+                from sglang.srt.layers.quantization.unquant import (
+                    _is_k_major_bf16_dense,
+                    _ppu_bf16_dense_enabled,
                 )
+
+                if (
+                    _ppu_bf16_dense_enabled()
+                    and hidden_states.dim() == 2
+                    and hidden_states.shape[0] > 0
+                    and _is_k_major_bf16_dense(hidden_states, lm_head.weight, None)
+                    and (
+                        out is None
+                        or (out.dtype == torch.float32 and out.is_contiguous())
+                    )
+                ):
+                    from sglang.srt.layers import deep_gemm_wrapper
+
+                    logits = (
+                        out
+                        if out is not None
+                        else torch.empty(
+                            (hidden_states.shape[0], lm_head.weight.shape[0]),
+                            dtype=torch.float32,
+                            device=hidden_states.device,
+                        )
+                    )
+                    deep_gemm_wrapper.gemm_nt_bf16bf16f32(
+                        hidden_states, lm_head.weight, logits
+                    )
+                else:
+                    logits = torch.mm(
+                        hidden_states,
+                        lm_head.weight.T,
+                        out_dtype=torch.float32,
+                        out=out,
+                    )
             elif self.use_fp32_lm_head:
                 logits = torch.matmul(
                     hidden_states.to(torch.float32),
@@ -1255,11 +1285,13 @@ class LogitsProcessor(nn.Module):
                 )
             else:
                 x_lm = hidden_states.to(lm_head.weight.dtype)
+                _x_lm_m = x_lm.numel() // x_lm.shape[-1] if x_lm.numel() > 0 else 0
                 if (
                     embedding_bias is None
                     and x_lm.dtype == torch.bfloat16
                     and lm_head.weight.dtype == torch.bfloat16
-                    and 1 <= x_lm.shape[0] <= 128
+                    and _x_lm_m > 0
+                    and (_x_lm_m <= 128 or (_x_lm_m % 256 == 0))
                     and x_lm.is_contiguous()
                     and lm_head.weight.is_contiguous()
                 ):
@@ -1270,7 +1302,8 @@ class LogitsProcessor(nn.Module):
                     )
                     _lm_done = False
                     if (
-                        1 <= x_lm.shape[0] <= 64
+                        x_lm.dim() == 2
+                        and 1 <= x_lm.shape[0] <= 64
                         and lm_head.weight.shape[1] >= 2560
                         and _ppu_bf16_dense_enabled()
                     ):
