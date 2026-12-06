@@ -188,6 +188,7 @@ class Qwen2MoeMLP(nn.Module):
             prefix=add_prefix("gate_up_proj", prefix),
             parallel_group=parallel_group,
         )
+        self.gate_up_proj._ppu_allow_se13_prepack = True
         self.down_proj = RowParallelLinear(
             intermediate_size,
             hidden_size,

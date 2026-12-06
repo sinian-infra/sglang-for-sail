@@ -46,10 +46,29 @@ def handle_ppu_backends(server_args: Any):
     if not envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.is_set():
         envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.set(False)
     from sglang.srt.arg_groups.model_override_base import model_config_of
-    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k3
+    from sglang.srt.configs.model_config import (
+        is_deepseek_dsa,
+        is_kimi_k3,
+        is_qwen3_5,
+    )
     from sglang.srt.utils.common import get_device_sm
 
     model_cfg = model_config_of(server_args)
+    if is_qwen3_5(model_cfg.hf_config) and get_device_sm() >= 89:
+        # Verified Qwen3.5-9B / Qwen3.5-35B-A3B defaults on PPU SM89+:
+        # enable 12-bit PRMT-LUT8 weight compression and hybrid DeepGEMM BF16
+        # routing automatically unless the user explicitly overrides them.
+        if "SGLANG_PPU_12BIT_WEIGHTS" not in os.environ:
+            os.environ["SGLANG_PPU_12BIT_WEIGHTS"] = "1"
+            logger.info(
+                "Qwen3.5 on PPU SM89+: auto-enabling SGLANG_PPU_12BIT_WEIGHTS=1."
+            )
+        if not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+            os.environ["_SGLANG_PPU_AUTO_DEEPGEMM_BF16_HYBRID"] = "1"
+            logger.info(
+                "Qwen3.5 on PPU SM89+: auto-enabling hybrid DeepGEMM BF16 dense routing."
+            )
+
     if is_kimi_k3(model_cfg.hf_config):
         # Kimi-K3.1-Pro requires strict lossless BF16/FP32/MXFP4 math (no 12-bit
         # packing or extra prepacked-weight VRAM under high mem_fraction_static).

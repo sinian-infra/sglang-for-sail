@@ -1939,6 +1939,13 @@ QWEN3_5_KV_SCALE_MAPPER = WeightsMapper(
 )
 
 
+def _apply_qwen3_5_ppu_env_defaults() -> None:
+    if is_sail() and get_device_sm() >= 89:
+        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "1")
+        if not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+            os.environ.setdefault("_SGLANG_PPU_AUTO_DEEPGEMM_BF16_HYBRID", "1")
+
+
 class Qwen3_5ForCausalLM(nn.Module):
     """Qwen3.5 Model with support for dense variant."""
 
@@ -2018,6 +2025,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         is_nextn: bool = False,
     ) -> None:
         super().__init__()
+        _apply_qwen3_5_ppu_env_defaults()
         self.config = config
         self.hidden_size = config.hidden_size
         self.pp_group = get_parallel().pp_group
@@ -2644,6 +2652,7 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         prefix: str = "",
         language_model_cls=Qwen3_5ForCausalLM,
     ):
+        _apply_qwen3_5_ppu_env_defaults()
         super().__init__(config, quant_config, prefix, language_model_cls)
 
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
@@ -2858,6 +2867,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3VLForConditionalGeneration):
         prefix: str = "",
         language_model_cls=Qwen3_5MoeForCausalLM,
     ) -> None:
+        _apply_qwen3_5_ppu_env_defaults()
         super().__init__(config, quant_config, prefix, language_model_cls)
         rope_config = getattr(self.config, "rope_parameters", None) or getattr(
             self.config, "rope_scaling", {}

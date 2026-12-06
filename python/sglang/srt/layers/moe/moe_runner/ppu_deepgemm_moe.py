@@ -149,7 +149,11 @@ _PPU_SM89_NUM_SMS: Optional[int] = None
 
 
 def _get_ppu_sm89_bf16_g2_plan(
-    num_tokens: int, num_tokens_padded: int, inter_dim: int, hidden_dim: int
+    num_tokens: int,
+    num_tokens_padded: int,
+    inter_dim: int,
+    hidden_dim: int,
+    num_experts: int = 0,
 ) -> Tuple[int, Optional[List[int]]]:
     """Return (g2_rows, flat_config) for PPU SM89+ BF16 MoE GEMM2.
 
@@ -158,6 +162,7 @@ def _get_ppu_sm89_bf16_g2_plan(
     bf16_grouped_deep_gemm_NoPad for 2 <= M <= 31 (top_k=8). Padding lhs/out/
     expert_ids to 256 rows (with expert_id=-1 on pad rows and m_rows intact)
     is mathematically lossless and bypasses batched_gemvt_kernel cleanly.
+    Hand-tuned 39-SM small tiles are scoped to fine-grained MoEs (E>=64, I<=1024).
     """
     global _PPU_SM89_NUM_SMS
     if _PPU_SM89_NUM_SMS is None:
@@ -168,14 +173,15 @@ def _get_ppu_sm89_bf16_g2_plan(
         except Exception:
             _PPU_SM89_NUM_SMS = 0
 
-    if _PPU_SM89_NUM_SMS == 39 and 512 <= num_tokens <= 2048 and inter_dim >= 256 and hidden_dim >= 1024:
+    _is_fine_grained = num_experts >= 64 and 256 <= inter_dim <= 1024 and hidden_dim >= 1024
+    if _PPU_SM89_NUM_SMS == 39 and 512 <= num_tokens <= 2048 and _is_fine_grained:
         return num_tokens_padded, [39, 128, 128, 64, 64, 64, 2, 0, 128, 0]
     if _PPU_SM89_NUM_SMS <= 0 or num_tokens < 2 or num_tokens > 128:
         return num_tokens_padded, None
 
     g2_rows = 256 if num_tokens_padded < 256 else num_tokens_padded
-    # Tuned ZW-M890P (39 SMs) TensorCore tiles for BF16 GEMM2
-    if _PPU_SM89_NUM_SMS == 39 and inter_dim >= 256 and hidden_dim >= 1024:
+    # Tuned ZW-M890P (39 SMs) TensorCore tiles for fine-grained BF16 GEMM2
+    if _PPU_SM89_NUM_SMS == 39 and _is_fine_grained:
         if num_tokens_padded <= 64:
             cfg = [39, 16, 64, 64, 16, 16, 3, 0, 128, 0]
         elif num_tokens_padded < 1024:
@@ -187,9 +193,9 @@ def _get_ppu_sm89_bf16_g2_plan(
 
 
 def _get_ppu_sm89_bf16_g1_config(
-    num_tokens: int, n_dim: int, k_dim: int
+    num_tokens: int, n_dim: int, k_dim: int, num_experts: int = 0
 ) -> Optional[List[int]]:
-    """Return ZW-M890P (39 SM) tuned tile config for BF16 MoE GEMM1 fused."""
+    """Return ZW-M890P (39 SM) tuned tile config for fine-grained BF16 MoE GEMM1."""
     global _PPU_SM89_NUM_SMS
     if _PPU_SM89_NUM_SMS is None:
         try:
@@ -198,7 +204,7 @@ def _get_ppu_sm89_bf16_g1_config(
             _PPU_SM89_NUM_SMS = props.multi_processor_count if sm >= 89 else 0
         except Exception:
             _PPU_SM89_NUM_SMS = 0
-    if _PPU_SM89_NUM_SMS != 39 or n_dim < 512 or k_dim < 1024:
+    if _PPU_SM89_NUM_SMS != 39 or num_experts < 64 or not (512 <= n_dim <= 2048) or k_dim < 1024:
         return None
     if num_tokens <= 24:
         return [39, 16, 64, 64, 16, 32, 3]
@@ -1367,7 +1373,7 @@ def deep_moe_impl_fused(
                 topk_ids,
             )
         else:
-            _bf16_g1_cfg = _get_ppu_sm89_bf16_g1_config(num_tokens, N, K)
+            _bf16_g1_cfg = _get_ppu_sm89_bf16_g1_config(num_tokens, N, K, num_experts=E)
             if (
                 _bf16_g1_cfg is not None
                 and _PPU_SM89_NUM_SMS == 39
@@ -1616,7 +1622,7 @@ def deep_moe_impl_fused(
             if _ppu_g2_sids is None:
                 if _is_pure_bf16_g2:
                     _bf16_g2_rows, _bf16_g2_cfg = _get_ppu_sm89_bf16_g2_plan(
-                        num_tokens, num_tokens_padded, N // 2, K
+                        num_tokens, num_tokens_padded, N // 2, K, num_experts=E
                     )
                 else:
                     _bf16_g2_rows, _bf16_g2_cfg = num_tokens_padded, None

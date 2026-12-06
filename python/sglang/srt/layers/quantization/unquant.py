@@ -123,18 +123,22 @@ _PPU_BF16_DENSE_DEVICE_SM = get_device_sm() if _is_ppu else 0
 def _ppu_bf16_dense_enabled() -> bool:
     """Whether the unquantized BF16 dense GEMM may take the PPU DeepGEMM path.
 
-    On PPU1.5 (SM89+, e.g. ZW-M890P), DeepGEMM BF16 beats acblas across decode
-    and prefill shapes, so auto-enable by default unless explicitly disabled via
-    SGLANG_SAIL_DEEPGEMM_DENSE_BF16=0. Keep PPU1.0 (SM80) opt-in.
+    Follows upstream default OFF for arbitrary/unverified models so they incur
+    zero unexpected DeepGEMM precompile latency or untested-shape regressions.
+    Verified SM89+ models (Qwen3.5 hybrid auto, Kimi-K3 full) opt in via
+    handle_ppu_backends() / model init; explicit SGLANG_SAIL_DEEPGEMM_DENSE_BF16
+    always takes precedence.
     """
     if not _is_ppu:
         return False
     if envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
         sw = envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
-    else:
+    elif os.environ.get("_SGLANG_PPU_AUTO_DEEPGEMM_BF16_HYBRID") == "1":
         from sglang.kernels.ops.ppu_decode_kernels import is_ppu_sm89
 
         sw = is_ppu_sm89()
+    else:
+        sw = False
     return (
         sw
         and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
@@ -844,7 +848,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
         w = getattr(layer, "weight", None)
         if _is_ppu and not is_batch_invariant_mode_enabled():
             if (
-                w is not None
+                getattr(layer, "_ppu_allow_se13_prepack", False)
+                and w is not None
                 and w.is_cuda
                 and w.dtype == torch.bfloat16
                 and tuple(w.shape) == (1024, 2048)

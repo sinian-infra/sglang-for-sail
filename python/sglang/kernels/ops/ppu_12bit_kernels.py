@@ -45,7 +45,10 @@ _MAX_ABS_DROP_ERR = 1e-3
 
 
 def is_ppu_12bit_enabled() -> bool:
-    if os.environ.get("SGLANG_PPU_12BIT_WEIGHTS", "1") != "1":
+    # Default OFF globally so arbitrary third-party BF16 models stay 100% lossless
+    # with zero extra prepack VRAM tax. Auto-enabled for verified Qwen3.5 models
+    # in handle_ppu_backends() / Qwen3_5 model init; explicit =0/1 always wins.
+    if os.environ.get("SGLANG_PPU_12BIT_WEIGHTS", "0") != "1":
         return False
     from sglang.kernels.ops.ppu_decode_kernels import is_ppu_sm89
 
