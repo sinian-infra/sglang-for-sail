@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from enum import Enum
 from typing import TYPE_CHECKING, Callable, List, Optional
 
@@ -317,8 +318,12 @@ def _ppu_bf16_dense_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
         return F.linear(x, weight)
     _PPU_BF16_DENSE_STATS["hit"] += 1
     # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
-    # validation; keep the message and cadence stable.
-    if envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set():
+    # validation; keep the message and cadence stable when explicitly opted in.
+    _explicit_bf16_env = (
+        envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set()
+        and os.environ.get("_SGLANG_PPU_AUTO_DEEPGEMM_BF16") != "1"
+    )
+    if _explicit_bf16_env:
         if _PPU_BF16_DENSE_STATS["hit"] <= 20 or _PPU_BF16_DENSE_STATS["hit"] % 500 == 0:
             logger.warning(
                 "SAIL-DG-BF16-HIT n=%s M=%s N=%s K=%s",

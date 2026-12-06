@@ -158,7 +158,7 @@ from sglang.srt.runtime_context import (
     linear_attn_tp_size,
 )
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_hip, is_npu, is_sail, make_pp_layers
+from sglang.srt.utils import get_device_sm, is_hip, is_npu, is_sail, make_pp_layers
 from sglang.srt.utils.common import (
     BumpAllocator,
     add_prefix,
@@ -3236,6 +3236,20 @@ class KimiK3DecoderLayer(nn.Module):
         return self.ffn_boundary.finish(hidden_states, forward_batch)
 
 
+def _apply_kimi_k3_ppu_env_defaults() -> None:
+    # Kimi-K3.1-Pro requires exact lossless BF16/FP32/MXFP4 math (no 12-bit
+    # weight packing or extra packed-weight VRAM under high mem_fraction_static),
+    # and benefits from DeepGEMM BF16 across all BF16 dense projections on PPU SM89+.
+    os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
+    if (
+        is_sail()
+        and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set()
+        and get_device_sm() >= 89
+    ):
+        envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.set(True)
+        os.environ["_SGLANG_PPU_AUTO_DEEPGEMM_BF16"] = "1"
+
+
 class KimiK3LinearModel(nn.Module):
     """K3 language-model backbone."""
 
@@ -3246,9 +3260,7 @@ class KimiK3LinearModel(nn.Module):
         prefix: str = "",
     ):
         super().__init__()
-        # Kimi-K3.1-Pro requires exact lossless BF16/FP32/MXFP4 math (no 12-bit
-        # weight packing or extra packed-weight VRAM under high mem_fraction_static).
-        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
+        _apply_kimi_k3_ppu_env_defaults()
         self.config = config
         self.pp_group = get_parallel().pp_group
         self.dspark_layers_to_capture: Optional[list[int]] = None
@@ -3529,9 +3541,7 @@ class KimiK3LinearForCausalLM(nn.Module):
         prefix: str = "",
     ) -> None:
         super().__init__()
-        # Kimi-K3.1-Pro requires exact lossless BF16/FP32/MXFP4 math (no 12-bit
-        # weight packing or extra packed-weight VRAM under high mem_fraction_static).
-        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
+        _apply_kimi_k3_ppu_env_defaults()
         self.config = config
         self.quant_config = quant_config
         if quant_config is not None:
@@ -4120,9 +4130,7 @@ class KimiK3ForConditionalGeneration(nn.Module):
         **kwargs,
     ) -> None:
         super().__init__()
-        # Kimi-K3.1-Pro requires exact lossless BF16/FP32/MXFP4 math (no 12-bit
-        # weight packing or extra packed-weight VRAM under high mem_fraction_static).
-        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
+        _apply_kimi_k3_ppu_env_defaults()
         self.config = config
         self.quant_config = quant_config
 

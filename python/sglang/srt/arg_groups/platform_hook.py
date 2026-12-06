@@ -46,9 +46,46 @@ def handle_ppu_backends(server_args: Any):
     if not envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.is_set():
         envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.set(False)
     from sglang.srt.arg_groups.model_override_base import model_config_of
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.configs.model_config import is_deepseek_dsa, is_kimi_k3
+    from sglang.srt.utils.common import get_device_sm
 
-    if is_deepseek_dsa(model_config_of(server_args).hf_config):
+    model_cfg = model_config_of(server_args)
+    if is_kimi_k3(model_cfg.hf_config):
+        # Kimi-K3.1-Pro requires strict lossless BF16/FP32/MXFP4 math (no 12-bit
+        # packing or extra prepacked-weight VRAM under high mem_fraction_static).
+        os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")
+        # Enable PPU DeepGEMM BF16 across all Kimi-K3 BF16 dense projections
+        # (including latent MoE up_proj, MLA q_b/kv_b, KDA f_b/g_b, lm_head) on SM89+.
+        if not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set() and get_device_sm() >= 89:
+            envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.set(True)
+            os.environ["_SGLANG_PPU_AUTO_DEEPGEMM_BF16"] = "1"
+            logger.info(
+                "Kimi-K3 on PPU SM89+: auto-enabling SGLANG_SAIL_DEEPGEMM_DENSE_BF16=1."
+            )
+        if cfg.pp_size > 1:
+            if not envs.SGLANG_PP_COMM_OVERLAP.is_set():
+                envs.SGLANG_PP_COMM_OVERLAP.set(True)
+                logger.info(
+                    "Kimi-K3 on PPU with PP>1: auto-enabling SGLANG_PP_COMM_OVERLAP=1."
+                )
+            if not envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.is_set():
+                envs.SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM.set(True)
+                logger.info(
+                    "Kimi-K3 on PPU with PP>1: auto-enabling "
+                    "SGLANG_PP_SKIP_PURE_CHUNKED_OUTPUT_COMM=1."
+                )
+            if (
+                cfg.pp_size == 4
+                and model_cfg.num_hidden_layers == 93
+                and "SGLANG_PP_LAYER_PARTITION" not in os.environ
+            ):
+                os.environ["SGLANG_PP_LAYER_PARTITION"] = "25,24,23,21"
+                logger.info(
+                    "Kimi-K3 (93L, PP=4) on PPU: auto-setting "
+                    "SGLANG_PP_LAYER_PARTITION=25,24,23,21."
+                )
+
+    if is_deepseek_dsa(model_cfg.hf_config):
         if cfg.dsa_decode_backend is None:
             declare_resolution(
                 server_args,
