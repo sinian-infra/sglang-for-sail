@@ -74,14 +74,6 @@ void attn_res_fused_prefill_ppu_cuda(
     double eps,
     bool has_delta,
     bool write_bank);
-
-void split_qkv_transpose_l2norm_ppu_cuda(
-    torch::Tensor conv_out_dt,
-    torch::Tensor q_out,
-    torch::Tensor k_out,
-    torch::Tensor v_out,
-    int64_t num_heads,
-    double eps);
 """
 
 _CUDA_SRC = r"""
@@ -926,104 +918,6 @@ void attn_res_fused_prefill_ppu_cuda(
     }
 }
 
-// ============================================================================
-// 5. Fused KDA Prefill Split + Coalesced Transpose [D, T] -> Q/K/V [1, T, H, 128]
-//    + Fused Q/K L2-Norm (replaces 3x transpose copies + 2x Triton l2norm_fwd)
-// ============================================================================
-__global__ __launch_bounds__(256) void split_qkv_transpose_l2norm_h128_kernel(
-    const __nv_bfloat16* __restrict__ conv_out_dt,
-    __nv_bfloat16* __restrict__ q_out,
-    __nv_bfloat16* __restrict__ k_out,
-    __nv_bfloat16* __restrict__ v_out,
-    int T,
-    int H,
-    float eps) {
-    const int t0 = blockIdx.x * 32;
-    const int h = blockIdx.y;
-    const int part = blockIdx.z;  // 0=Q, 1=K, 2=V
-    const int tx = threadIdx.x;   // 0..31
-    const int ty = threadIdx.y;   // 0..7
-
-    __shared__ __nv_bfloat16 smem[32][129];
-
-    const int base_d = (part * H + h) * 128;
-    if ((t0 + 32 <= T) && ((T & 7) == 0)) {
-        // Vectorized 128-bit float4 load: 4 threads along T (32 bf16) x 64 along D
-        const int tid = ty * 32 + tx;
-        const int gt = (tid & 3) * 8;
-        const int gr = tid >> 2;  // 0..63
-#pragma unroll
-        for (int pass = 0; pass < 2; ++pass) {
-            const int r = gr + pass * 64;
-            const float4 v4 = *reinterpret_cast<const float4*>(
-                conv_out_dt + (int64_t)(base_d + r) * T + t0 + gt);
-            const __nv_bfloat16* bv = reinterpret_cast<const __nv_bfloat16*>(&v4);
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                smem[gt + i][r] = bv[i];
-            }
-        }
-    } else {
-        const int t_in = t0 + tx;
-        if (t_in < T) {
-#pragma unroll
-            for (int r = ty; r < 128; r += 8) {
-                smem[tx][r] = conv_out_dt[(int64_t)(base_d + r) * T + t_in];
-            }
-        }
-    }
-    __syncthreads();
-
-    __nv_bfloat16* dst_base = (part == 0) ? q_out : ((part == 1) ? k_out : v_out);
-    const bool do_norm = (part < 2);
-
-#pragma unroll
-    for (int lt = ty; lt < 32; lt += 8) {
-        const int t = t0 + lt;
-        if (t >= T) break;
-        const int c = tx * 4;
-        float x0 = __bfloat162float(smem[lt][c]);
-        float x1 = __bfloat162float(smem[lt][c + 1]);
-        float x2 = __bfloat162float(smem[lt][c + 2]);
-        float x3 = __bfloat162float(smem[lt][c + 3]);
-        if (do_norm) {
-            float sq = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
-            sq = warp_reduce_sum(sq);
-            float inv = rsqrtf(sq + eps);
-            x0 *= inv;
-            x1 *= inv;
-            x2 *= inv;
-            x3 *= inv;
-        }
-        uint64_t pack;
-        __nv_bfloat162* pb = reinterpret_cast<__nv_bfloat162*>(&pack);
-        pb[0] = __floats2bfloat162_rn(x0, x1);
-        pb[1] = __floats2bfloat162_rn(x2, x3);
-        *reinterpret_cast<uint64_t*>(
-            dst_base + ((int64_t)t * H + h) * 128 + c) = pack;
-    }
-}
-
-void split_qkv_transpose_l2norm_ppu_cuda(
-    torch::Tensor conv_out_dt,
-    torch::Tensor q_out,
-    torch::Tensor k_out,
-    torch::Tensor v_out,
-    int64_t num_heads,
-    double eps) {
-    const int T = static_cast<int>(conv_out_dt.size(1));
-    const int H = static_cast<int>(num_heads);
-    if (T <= 0 || H <= 0) return;
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    dim3 grid((T + 31) / 32, H, 3);
-    dim3 block(32, 8);
-    split_qkv_transpose_l2norm_h128_kernel<<<grid, block, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(conv_out_dt.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(q_out.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(k_out.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(v_out.data_ptr()),
-        T, H, static_cast<float>(eps));
-}
 """
 
 
@@ -1092,7 +986,6 @@ def _get_mod():
                             "ep_gather_ppu_cuda",
                             "situ_and_mul_post_quant_mxfp4_ppu_cuda",
                             "attn_res_fused_prefill_ppu_cuda",
-                            "split_qkv_transpose_l2norm_ppu_cuda",
                         ],
                         extra_cuda_cflags=["-O3"],
                         build_directory=build_dir,
@@ -1266,43 +1159,3 @@ def try_attn_res_fused_prefill_ppu(
         bool(write_bank_row),
     )
     return out, prefix_out
-
-
-def try_split_qkv_transpose_l2norm_ppu(
-    conv_out_dt: torch.Tensor,
-    q_dim: int,
-    k_dim: int,
-    v_dim: int,
-    head_dim: int = 128,
-    eps: float = 1e-6,
-) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-    if (
-        conv_out_dt.ndim != 2
-        or conv_out_dt.dtype != torch.bfloat16
-        or not conv_out_dt.is_contiguous()
-        or head_dim != 128
-        or q_dim != k_dim
-        or k_dim != v_dim
-        or q_dim % 128 != 0
-        or conv_out_dt.shape[0] != q_dim + k_dim + v_dim
-    ):
-        return None
-    mod = _get_mod()
-    if mod is None:
-        return None
-    T = conv_out_dt.shape[1]
-    H = q_dim // 128
-    q_out = torch.empty((1, T, H, 128), dtype=torch.bfloat16, device=conv_out_dt.device)
-    k_out = torch.empty((1, T, H, 128), dtype=torch.bfloat16, device=conv_out_dt.device)
-    v_out = torch.empty((1, T, H, 128), dtype=torch.bfloat16, device=conv_out_dt.device)
-    if T == 0:
-        return q_out, k_out, v_out
-    mod.split_qkv_transpose_l2norm_ppu_cuda(
-        conv_out_dt,
-        q_out,
-        k_out,
-        v_out,
-        int(H),
-        float(eps),
-    )
-    return q_out, k_out, v_out

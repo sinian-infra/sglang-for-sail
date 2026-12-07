@@ -70,6 +70,30 @@ def handle_ppu_backends(server_args: Any):
             )
 
     if is_kimi_k3(model_cfg.hf_config):
+        # Enforce the optimized Sinian PLA wheel (fixes tc02 FlashKDA prefill
+        # repair_kernel bottleneck and enables native int32/state_pool/track).
+        if os.environ.get("SGLANG_PPU_SKIP_PLA_VERSION_CHECK", "0") != "1":
+            import importlib.metadata
+
+            _required_pla_prefix = "1.2.0+sinian.6eb0bbd"
+            _pla_whl_url = (
+                "https://sinian-metrics-platform.oss-cn-hangzhou.aliyuncs.com/"
+                "kis-component/SinianPLA/1.2.0%2Bsinian.6eb0bbd.cuda13.0.0/ubuntu/"
+                "pla-1.2.0%2Bsinian.6eb0bbd.cuda13.0.0.ubuntu2404.sdk2.2.1-"
+                "cp312-cp312-linux_x86_64.whl"
+            )
+            try:
+                _installed_pla_ver = importlib.metadata.version("pla")
+            except importlib.metadata.PackageNotFoundError:
+                _installed_pla_ver = "<not installed>"
+            if not _installed_pla_ver.startswith(_required_pla_prefix):
+                raise RuntimeError(
+                    f"Kimi-K3 on PPU requires pla version starting with "
+                    f"'{_required_pla_prefix}', but found '{_installed_pla_ver}'. "
+                    f"Please install the required PLA wheel:\n"
+                    f"  pip install --force-reinstall --no-deps \"{_pla_whl_url}\"\n"
+                    f"(Set SGLANG_PPU_SKIP_PLA_VERSION_CHECK=1 to bypass this check.)"
+                )
         # Kimi-K3.1-Pro requires strict lossless BF16/FP32/MXFP4 math (no 12-bit
         # packing or extra prepacked-weight VRAM under high mem_fraction_static).
         os.environ.setdefault("SGLANG_PPU_12BIT_WEIGHTS", "0")

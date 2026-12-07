@@ -1181,35 +1181,11 @@ class KDAAttnBackend(MambaAttnBackendBase):
         qkv = self._convolve_prefill(
             layer, forward_batch, mixed_qkv, conv_states, cache_indices
         )
-        qk_already_normed = False
-        if (
-            is_sail()
-            and self.kernel_dispatcher.prefill_backend.is_triton()
-            and qkv.ndim == 2
-            and qkv.stride(0) == 1
-            and qkv.stride(1) == qkv.shape[0]
-        ):
-            from sglang.kernels.ops.ppu_kimi_k3_kernels import (
-                try_split_qkv_transpose_l2norm_ppu,
-            )
+        q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
 
-            _qkv_res = try_split_qkv_transpose_l2norm_ppu(
-                qkv.transpose(0, 1),
-                layer.q_dim,
-                layer.k_dim,
-                layer.v_dim,
-                layer.head_q_dim,
-            )
-            if _qkv_res is not None:
-                q, k, v = _qkv_res
-                qk_already_normed = True
-
-        if not qk_already_normed:
-            q, k, v = qkv.split([layer.q_dim, layer.k_dim, layer.v_dim], dim=-1)
-
-            q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
-            k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
-            v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
+        q = q.unflatten(-1, (-1, layer.head_q_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
+        k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
+        v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)  # n (h d) -> 1 n h d
 
         if a.ndim == 3:
             a = a.unflatten(-1, (-1, layer.head_k_dim))
@@ -1267,7 +1243,6 @@ class KDAAttnBackend(MambaAttnBackendBase):
             beta_is_raw=True,
             extend_seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             extend_prefix_lens=forward_batch.extend_prefix_lens,
-            qk_already_normed=qk_already_normed,
             layer_id=layer.layer_id,
             # draft_extend_v2 must stay rollback-able, so kernels that commit state
             # in place (e.g. FlashKDA) must not run for it.

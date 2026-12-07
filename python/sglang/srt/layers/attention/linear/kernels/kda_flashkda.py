@@ -1,3 +1,5 @@
+from functools import lru_cache
+import inspect
 from numbers import Integral
 from typing import Optional
 
@@ -8,6 +10,45 @@ from sglang.srt.layers.attention.linear.kernels.kernel_backend import (
     LinearAttnKernelBase,
 )
 from sglang.srt.utils import is_sail, logger
+
+
+@lru_cache(maxsize=1)
+def _pla_flashkda_capabilities() -> tuple[bool, bool]:
+    """Probe installed pla.prefill.flashkdapro.flashkda_fwd optional kwargs.
+
+    Returns ``(supports_state_pool, supports_track_state)``.
+    """
+    try:
+        from pla.prefill.flashkdapro import flashkda_fwd
+
+        params = inspect.signature(flashkda_fwd).parameters
+        has_pool = "state_pool" in params and "state_indices" in params
+        has_track = "track_state" in params and "track_chunk_idx" in params
+        return has_pool, has_track
+    except Exception:
+        return False, False
+
+
+def _pla_can_track_state(
+    device: torch.device,
+    track_state: Optional[torch.Tensor],
+    track_chunk_idx: Optional[torch.Tensor],
+) -> bool:
+    if not is_sail() or track_state is None or track_chunk_idx is None:
+        return False
+    _, has_track = _pla_flashkda_capabilities()
+    if not has_track:
+        return False
+    if (
+        track_state.dtype != torch.float32
+        or not track_state.is_contiguous()
+        or not track_chunk_idx.is_contiguous()
+    ):
+        return False
+    try:
+        return tuple(torch.cuda.get_device_capability(device)) == (8, 9)
+    except Exception:
+        return False
 
 # FlashKDA chunk size. Sequences shorter than this fall back to Triton.
 _FLASHKDA_CHUNK_SIZE = 64
@@ -177,12 +218,17 @@ class FlashKDAKernel(LinearAttnKernelBase):
         # radix extra_buffer track path needs; route tracked batches through
         # the Triton chunk_kda fallback instead of silently skipping the
         # snapshot (that would corrupt prefix-cache restores).
+        track_state = kwargs.get("track_state")
+        track_chunk_idx = kwargs.get("track_chunk_idx")
+        pla_native_track = return_intermediate_states and _pla_can_track_state(
+            q.device, track_state, track_chunk_idx
+        )
         reason = self._fallback_reason(
             lower_bound,
             is_spec_decode,
             query_start_loc,
             extend_seq_lens_cpu,
-            return_intermediate_states,
+            return_intermediate_states and not pla_native_track,
         )
         if reason is not None:
             logger.info_once(
@@ -202,16 +248,12 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 lower_bound=lower_bound,
                 beta_is_raw=beta_is_raw,
                 return_intermediate_states=return_intermediate_states,
-                track_state=kwargs.get("track_state"),
-                track_chunk_idx=kwargs.get("track_chunk_idx"),
+                track_state=track_state,
+                track_chunk_idx=track_chunk_idx,
             )
 
-        # Only reachable when return_intermediate_states is False (the True case
-        # is served by the Triton fallback above), so honor the (out) vs (out, h)
-        # return contract and hand back just the output tensor -- kda_nvidia and
-        # kda_ptx do the same. Wrapping into (out, None) here made non-track
-        # batches (track_ssm=False, which never unpack) receive a tuple and fail
-        # on `.shape` downstream (o_norm / fused_norm_gate).
+        # Only reachable when return_intermediate_states is False or handled in-place
+        # via PLA's TC02 track_state snapshot buffer (never needing per-chunk h).
         return self._flashkda_extend(
             q,
             k,
@@ -226,6 +268,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
             lower_bound=lower_bound,
             beta_is_raw=beta_is_raw,
             extend_seq_lens_cpu=extend_seq_lens_cpu,
+            track_state=track_state if pla_native_track else None,
+            track_chunk_idx=track_chunk_idx if pla_native_track else None,
         )
 
     def _fallback_reason(
@@ -308,6 +352,8 @@ class FlashKDAKernel(LinearAttnKernelBase):
         lower_bound: Optional[float] = None,
         beta_is_raw: bool = False,
         extend_seq_lens_cpu: Optional[list] = None,
+        track_state: Optional[torch.Tensor] = None,
+        track_chunk_idx: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         # Input shapes (varlen, B == 1, matching chunk_kda's contract):
         #   q, k = [1, packed_seq, H, K]   v = [1, packed_seq, HV, V]
@@ -335,16 +381,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
         if dt_bias is not None:
             dt_bias = dt_bias.reshape(num_heads, -1).float().contiguous()
 
-        # cu_seqlens must be int64 for flash_kda (FLA casts to long).
-        cu_seqlens = query_start_loc.to(torch.int64)
-
-        # flash_kda varlen state is [N, H, V, K] -- the SAME layout as sglang's
-        # KDA pool, so no transpose is needed. Advanced indexing copies, so the
-        # final state is written back in-place below (matching chunk_kda).
-        initial_state = ssm_states[cache_indices].contiguous()
-
         out_buf = torch.empty_like(v)
-        final_state = torch.empty_like(initial_state)
 
         if is_sail():
             from pla.prefill.flashkdapro import flashkda_fwd
@@ -354,25 +391,63 @@ class FlashKDAKernel(LinearAttnKernelBase):
             )
 
             batch_size, seq_len, num_heads, head_dim = q.shape
-            flashkda_fwd(
-                q=q.view(batch_size * seq_len, num_heads, head_dim),
-                k=k.view(batch_size * seq_len, num_heads, head_dim),
-                v=v.view(batch_size * seq_len, num_heads, head_dim),
-                g=g.view(batch_size * seq_len, num_heads, head_dim),
-                beta=beta.view(batch_size * seq_len, num_heads),
-                A_log=A_log,
-                dt_bias=dt_bias,
-                out=out_buf.view(batch_size * seq_len, num_heads, head_dim),
-                scale=scale,
-                lower_bound=lower_bound,
-                initial_state=initial_state,
-                final_state=final_state,
-                cu_seqlens=cu_seqlens,
-                raw_cu_seqlens=_pla_host_offsets(
-                    extend_seq_lens_cpu, query_start_loc, batch_size * seq_len
-                ),
-            )
+            # PLA 1.2.0 consumes int32 cu_seqlens directly without per-layer
+            # GPU->CPU range-check syncs (int64 triggers cu_seqlens[-1].item()).
+            cu_seqlens = query_start_loc.to(torch.int32).contiguous()
+            has_pool, _ = _pla_flashkda_capabilities()
+            extra_kwargs = {}
+            if track_state is not None and track_chunk_idx is not None:
+                extra_kwargs["track_state"] = track_state
+                extra_kwargs["track_chunk_idx"] = track_chunk_idx
+
+            if has_pool:
+                flashkda_fwd(
+                    q=q.view(batch_size * seq_len, num_heads, head_dim),
+                    k=k.view(batch_size * seq_len, num_heads, head_dim),
+                    v=v.view(batch_size * seq_len, num_heads, head_dim),
+                    g=g.view(batch_size * seq_len, num_heads, head_dim),
+                    beta=beta.view(batch_size * seq_len, num_heads),
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    out=out_buf.view(batch_size * seq_len, num_heads, head_dim),
+                    scale=scale,
+                    lower_bound=lower_bound,
+                    cu_seqlens=cu_seqlens,
+                    state_pool=ssm_states,
+                    state_indices=cache_indices.to(torch.int32).contiguous(),
+                    raw_cu_seqlens=_pla_host_offsets(
+                        extend_seq_lens_cpu, query_start_loc, batch_size * seq_len
+                    ),
+                    **extra_kwargs,
+                )
+            else:
+                initial_state = ssm_states[cache_indices].contiguous()
+                final_state = torch.empty_like(initial_state)
+                flashkda_fwd(
+                    q=q.view(batch_size * seq_len, num_heads, head_dim),
+                    k=k.view(batch_size * seq_len, num_heads, head_dim),
+                    v=v.view(batch_size * seq_len, num_heads, head_dim),
+                    g=g.view(batch_size * seq_len, num_heads, head_dim),
+                    beta=beta.view(batch_size * seq_len, num_heads),
+                    A_log=A_log,
+                    dt_bias=dt_bias,
+                    out=out_buf.view(batch_size * seq_len, num_heads, head_dim),
+                    scale=scale,
+                    lower_bound=lower_bound,
+                    initial_state=initial_state,
+                    final_state=final_state,
+                    cu_seqlens=cu_seqlens,
+                    raw_cu_seqlens=_pla_host_offsets(
+                        extend_seq_lens_cpu, query_start_loc, batch_size * seq_len
+                    ),
+                    **extra_kwargs,
+                )
+                ssm_states[cache_indices] = final_state
         else:
+            # cu_seqlens must be int64 for upstream flash_kda (FLA casts to long).
+            cu_seqlens = query_start_loc.to(torch.int64)
+            initial_state = ssm_states[cache_indices].contiguous()
+            final_state = torch.empty_like(initial_state)
             flash_kda = _load_flash_kda()
             flash_kda.fwd(
                 q,
@@ -389,8 +464,7 @@ class FlashKDAKernel(LinearAttnKernelBase):
                 final_state=final_state,
                 cu_seqlens=cu_seqlens,
             )
-
-        ssm_states[cache_indices] = final_state
+            ssm_states[cache_indices] = final_state
 
         # out_buf is already [1, packed_seq, HV, V].
         return out_buf
