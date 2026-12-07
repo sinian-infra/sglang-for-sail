@@ -103,6 +103,26 @@ def handle_ppu_backends(server_args: Any):
                     "Kimi-K3 (93L, PP=4) on PPU: auto-setting "
                     "SGLANG_PP_LAYER_PARTITION=25,24,23,21."
                 )
+        # Keep >=3.5% (~5 GiB on 144 GiB PPU-890P) dynamic headroom for Triton KDA,
+        # DeepGEMM RTC modules, and chunked-prefill activations when users pass
+        # extreme static fractions (e.g. 0.98). TP-sharded latent MoE frees ~3.1 GiB
+        # of weights on TP8 PP2, so KV capacity at 0.965 still exceeds Base at 0.98.
+        if (
+            cfg.mem_fraction_static is not None
+            and cfg.mem_fraction_static > 0.965
+            and cfg.max_total_tokens is None
+            and get_device_sm() >= 89
+        ):
+            logger.info(
+                "Kimi-K3 on PPU SM89+: capping mem_fraction_static from %.3f to 0.965 "
+                "to preserve dynamic activation/JIT headroom.",
+                cfg.mem_fraction_static,
+            )
+            declare_resolution(
+                server_args,
+                "_handle_ppu_backends",
+                mem_fraction_static=0.965,
+            )
 
     if is_deepseek_dsa(model_cfg.hf_config):
         if cfg.dsa_decode_backend is None:

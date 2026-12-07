@@ -879,6 +879,21 @@ class KimiK3MoE(nn.Module):
         ):
             self.__dict__.pop(prop, None)
 
+        # Free unused (tp_size - 1) / tp_size of replicated routed_expert_up_proj
+        # weights whenever all runtime paths go through _forward_fused's sharded
+        # _ppu_up_local_w (saves ~2.1 GiB/GPU on TP=8 PP=2).
+        if (
+            self._ppu_up_sharded
+            and self._ppu_up_local_w is not None
+            and self.routed_expert_up_proj is not None
+            and self._eligible_for_fused_front
+            and get_parallel().attn_cp_size == 1
+            and not k3_ar_fusion.enabled()
+        ):
+            local_up_w = self._ppu_up_local_w.contiguous().clone()
+            self._ppu_up_local_w = local_up_w
+            self.routed_expert_up_proj.weight.data = local_up_w
+
     @cached_property
     def _routed_needs_reduce(self):
         return self.tp_size > 1 and get_moe_a2a_backend().is_none()

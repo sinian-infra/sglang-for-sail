@@ -46,7 +46,7 @@ MAX_P2P_AG_TOKENS = 32
 MAX_P2P_AR_NORM_TOKENS = 16
 MAX_P2P_AR_RES_TOKENS = 4
 _SUPPORTED_P2P_WORLD_SIZES = (2, 4, 8)
-_SLOT_STRIDE_BYTES = 8 * 1024 * 1024  # 8 MB per slot (2 slots = 16 MB/rank)
+_SLOT_STRIDE_BYTES = 4 * 1024 * 1024  # 4 MB per slot (2 slots = 8 MB/rank; max payload 2.75 MB)
 
 _MOD = None
 _MOD_FAILED = False
