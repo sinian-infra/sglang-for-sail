@@ -544,8 +544,19 @@ class FlashAttentionBackend(AttentionBackend):
             page_size=self.page_size,
             causal=True,
             has_softcap=self.has_softcap,
-            num_splits=self.num_splits,
+            num_splits=(
+                self._resolve_decode_num_splits(
+                    batch_size, self.num_kv_heads, self.head_dim
+                )
+                if self.num_splits == 0
+                else self.num_splits
+            ),
         )
+
+    def _resolve_decode_num_splits(
+        self, batch_size: int, num_kv_heads: int, head_dim: int
+    ) -> int:
+        return self.decode_num_splits
 
     def validate_elastic_cuda_graph_recapture(self) -> None:
         if self.use_mla and self.fa_impl_ver != 3:
@@ -2896,7 +2907,11 @@ class FlashAttentionBackend(AttentionBackend):
                     num_splits=self._resolve_swa_fa4_num_splits(
                         is_swa_layer,
                         (
-                            self.decode_num_splits
+                            self._resolve_decode_num_splits(
+                                forward_batch.batch_size,
+                                layer.tp_k_head_num,
+                                layer.head_dim,
+                            )
                             if not is_swa_layer
                             and not use_cascade_attn
                             and not pa_swa_active
