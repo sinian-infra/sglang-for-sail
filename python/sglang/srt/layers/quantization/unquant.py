@@ -1174,6 +1174,19 @@ class UnquantizedLinearMethod(LinearMethodBase):
             and tuple(layer.weight.shape) in _gfx950_fp8w_weight_shapes
             else None
         )
+        if (
+            _is_ppu
+            and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+            and type(layer.weight.data) is torch.Tensor
+            and layer.weight.is_cuda
+            and layer.weight.dtype == torch.bfloat16
+            and getattr(layer, "bias", None) is None
+        ):
+            from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+                prepack_sail_12bit_dense,
+            )
+
+            prepack_sail_12bit_dense(layer.weight)
 
     def apply(
         self,
@@ -1181,6 +1194,30 @@ class UnquantizedLinearMethod(LinearMethodBase):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if (
+            _is_ppu
+            and envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+            and bias is None
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and layer.weight.dtype == torch.bfloat16
+            and not torch.compiler.is_compiling()
+        ):
+            x_shapes = x.shape
+            m = x.numel() // x_shapes[-1]
+            if 1 <= m <= 64:
+                from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+                    try_sail_12bit_dense,
+                )
+
+                out_12bit = torch.empty(
+                    (m, layer.weight.shape[0]), dtype=torch.bfloat16, device=x.device
+                )
+                if try_sail_12bit_dense(
+                    x.reshape(m, x_shapes[-1]), layer.weight, out_12bit
+                ):
+                    return out_12bit.view(*x_shapes[:-1], layer.weight.shape[0])
+
         if (
             getattr(layer, "small_m_rowmajor", False)
             and bias is None

@@ -1522,10 +1522,41 @@ class LogitsProcessor(nn.Module):
                 logits = tgemm.mm(hidden_states, lm_head.weight)
             else:
                 lhs = hidden_states.to(lm_head.weight.dtype)
-                if out is not None and out.dtype == lm_head.weight.dtype:
-                    logits = torch.matmul(lhs, lm_head.weight.T, out=out)
-                else:
-                    logits = torch.matmul(lhs, lm_head.weight.T)
+                used_sail_12bit = False
+                if (
+                    envs.SGLANG_OPT_SAIL_12BIT_BF16_WEIGHTS.get()
+                    and lhs.is_cuda
+                    and lhs.dim() == 2
+                    and 1 <= lhs.shape[0] <= 64
+                    and lhs.dtype == torch.bfloat16
+                    and lm_head.weight.dtype == torch.bfloat16
+                    and not torch.compiler.is_compiling()
+                ):
+                    from sglang.srt.hardware_backend.sail.bf16_12bit_weights import (
+                        try_sail_12bit_dense,
+                    )
+
+                    dst = (
+                        out
+                        if (
+                            out is not None
+                            and out.dtype == torch.bfloat16
+                            and out.is_contiguous()
+                        )
+                        else torch.empty(
+                            (lhs.shape[0], lm_head.weight.shape[0]),
+                            dtype=torch.bfloat16,
+                            device=lhs.device,
+                        )
+                    )
+                    if try_sail_12bit_dense(lhs, lm_head.weight, dst):
+                        logits = dst
+                        used_sail_12bit = True
+                if not used_sail_12bit:
+                    if out is not None and out.dtype == lm_head.weight.dtype:
+                        logits = torch.matmul(lhs, lm_head.weight.T, out=out)
+                    else:
+                        logits = torch.matmul(lhs, lm_head.weight.T)
         else:
             # GGUF models
             # TODO: use weight_packed_linear for GGUF models
