@@ -1947,6 +1947,56 @@ def _fwd_kernel_ep_gather(
         )
 
 
+@triton.jit
+def _fwd_kernel_ep_gather_vec(
+    input_tensor,
+    input_tensor_stride0,
+    recv_topk_ids,
+    recv_topk_ids_stride0,
+    recv_topk_weight,
+    recv_topk_weight_stride0,
+    input_index,
+    input_index_stride0,
+    output_tensor,
+    output_tensor_stride0,
+    routed_scaling_factor,
+    total_token_num,
+    TOPK: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """2D vectorized MoE EP gather over (TOPK, BLOCK_D) for small-batch decode."""
+    pid_d = tl.program_id(0).to(tl.int64)
+    pid_m = tl.program_id(1).to(tl.int64)
+    if pid_m >= total_token_num:
+        return
+    offs_k = tl.arange(0, TOPK).to(tl.int64)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D).to(tl.int64)
+    eids = tl.load(recv_topk_ids + pid_m * recv_topk_ids_stride0 + offs_k)
+    valid = eids >= 0
+    src_idx = tl.where(
+        valid,
+        tl.load(input_index + pid_m * input_index_stride0 + offs_k),
+        0,
+    ).to(tl.int64)
+    wts = tl.where(
+        valid,
+        tl.load(recv_topk_weight + pid_m * recv_topk_weight_stride0 + offs_k).to(
+            tl.float32
+        ),
+        0.0,
+    )
+    vals = tl.load(
+        input_tensor + src_idx[:, None] * input_tensor_stride0 + offs_d[None, :],
+        mask=valid[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    acc = tl.sum(vals * wts[:, None], axis=0) * routed_scaling_factor
+    tl.store(
+        output_tensor + pid_m * output_tensor_stride0 + offs_d,
+        acc.to(output_tensor.dtype.element_ty),
+    )
+
+
 @torch.no_grad()
 def ep_gather(
     input_tensor: torch.Tensor,
@@ -1956,9 +2006,45 @@ def ep_gather(
     output_tensor: torch.Tensor,
     routed_scaling_factor: float = 1.0,
 ):
-    num_warps = 2
     num_tokens = output_tensor.shape[0]
     hidden_size = input_tensor.shape[1]
+    topk_num = recv_topk_ids.shape[1]
+    # Small-batch decode fast path: BLOCK_D=128, num_warps=2 avoids the baseline
+    # BLOCK_D=1024 SM under-utilization while keeping the (TOPK, BLOCK_D) tile
+    # register-resident (no spilling). Bounded to <=1024 CTAs so large-batch
+    # prefill stays on the baseline kernel.
+    if (
+        0 < num_tokens <= 32
+        and topk_num in (2, 4, 8, 16)
+        and hidden_size % 128 == 0
+        and num_tokens * (hidden_size // 128) <= 1024
+        and input_tensor.stride(1) == 1
+        and output_tensor.stride(1) == 1
+        and recv_topk_ids.stride(1) == 1
+        and recv_topk_weight.stride(1) == 1
+        and input_index.stride(1) == 1
+    ):
+        block_d = 128
+        _fwd_kernel_ep_gather_vec[(hidden_size // block_d, num_tokens)](
+            input_tensor,
+            input_tensor.stride(0),
+            recv_topk_ids,
+            recv_topk_ids.stride(0),
+            recv_topk_weight,
+            recv_topk_weight.stride(0),
+            input_index,
+            input_index.stride(0),
+            output_tensor,
+            output_tensor.stride(0),
+            routed_scaling_factor,
+            num_tokens,
+            TOPK=topk_num,
+            BLOCK_D=block_d,
+            num_warps=2,
+        )
+        return
+
+    num_warps = 2
     BLOCK_D = 128 if hidden_size % 1024 != 0 else 1024  # block size of quantization
 
     # for models (hidden_size % 128 != 0, such as gpt-oss model)
