@@ -2803,6 +2803,9 @@ class Envs:
     # or FP8 KV. Requires a flash_attn_interface build with QSA support;
     # standard paths fall back when that build is unavailable.
     SGLANG_SAIL_QSA_FA3_SPARSE_ATTN = EnvBool(False)
+    # SM-aware SplitKV num_splits heuristic for SAIL FA3 decode on PPU SM89+.
+    # Set =0 to delegate num_splits=0 directly to flash_attn_interface.
+    SGLANG_OPT_SAIL_FA3_DECODE_NUM_SPLITS = EnvBool(True)
     # QSA indexer prefill scoring: route the weight-free MQA logits through
     # the SAIL DeepGEMM fp8_mqa_avg_logits kernel (q/k are quantized to
     # fp8 e4m3 on the fly, dequant scales ride the kernel's q_scale/k_scales)
