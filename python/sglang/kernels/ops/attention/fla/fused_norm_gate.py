@@ -8,7 +8,107 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
+
+
+@cache_once
+def _jit_rms_norm_gated_d128_module():
+    return load_jit(
+        "rms_norm_gated_d128_bf16_v3",
+        cuda_files=["elementwise/rms_norm_gated.cuh"],
+        cuda_wrappers=[("run", "RmsNormGatedD128Kernel::run")],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
+def _rms_norm_gated_d128_cuda_available() -> bool:
+    try:
+        _jit_rms_norm_gated_d128_module()
+        return True
+    except Exception:
+        return False
+
+
+def rms_norm_gated_d128_cuda(
+    x: torch.Tensor,
+    g: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    activation: str = "sigmoid",
+    cp_size: int = 1,
+    out_tokens: int | None = None,
+    gate_rank_major: bool = False,
+) -> torch.Tensor | None:
+    """Fast 1-warp-per-head CUDA RMSNorm+Gate for D=128 BF16 with optional CP
+    sequence-to-interleave scatter fused into the output store.
+    Returns None when preconditions are not met so callers fall back to Triton.
+    """
+    if (
+        x.dtype != torch.bfloat16
+        or g.dtype != torch.bfloat16
+        or weight is None
+        or weight.dtype not in (torch.bfloat16, torch.float32)
+        or not weight.is_contiguous()
+        or x.shape[-1] != 128
+        or g.shape[-1] != 128
+        or x.dim() < 2
+        or not x.is_contiguous()
+        or g.stride(-1) != 1
+        or activation not in ("sigmoid", "silu", "swish")
+        or not _rms_norm_gated_d128_cuda_available()
+    ):
+        return None
+
+    # Support [1, T, H, 128] or [T, H, 128] or [T, 128]
+    x_3d = x.squeeze(0) if (x.dim() == 4 and x.shape[0] == 1) else x
+    g_3d = g.squeeze(0) if (g.dim() == 4 and g.shape[0] == 1) else g
+    if x_3d.dim() == 2:
+        num_tokens, num_heads = x_3d.shape[0], 1
+        target_tokens = num_tokens if out_tokens is None else int(out_tokens)
+        expected_g_tokens = (
+            target_tokens if (gate_rank_major and cp_size > 1) else num_tokens
+        )
+        if g_3d.dim() != 2 or g_3d.shape != (expected_g_tokens, 128):
+            return None
+        stride_g_tok = g_3d.stride(0)
+        stride_g_head = 128
+    elif x_3d.dim() == 3:
+        num_tokens, num_heads, _ = x_3d.shape
+        target_tokens = num_tokens if out_tokens is None else int(out_tokens)
+        expected_g_tokens = (
+            target_tokens if (gate_rank_major and cp_size > 1) else num_tokens
+        )
+        if g_3d.dim() != 3 or g_3d.shape != (expected_g_tokens, num_heads, 128):
+            return None
+        stride_g_tok = g_3d.stride(0)
+        stride_g_head = g_3d.stride(1)
+    else:
+        return None
+
+    if cp_size > 1 and (target_tokens % cp_size != 0 or num_tokens > target_tokens):
+        return None
+
+    if cp_size > 1:
+        y = x.new_empty((target_tokens, num_heads * 128))
+    else:
+        y = torch.empty_like(x)
+
+    _jit_rms_norm_gated_d128_module().run(
+        x_3d,
+        g_3d,
+        weight,
+        y,
+        int(num_tokens),
+        int(target_tokens),
+        int(num_heads),
+        int(stride_g_tok),
+        int(stride_g_head),
+        int(cp_size),
+        float(eps),
+        bool(activation in ("silu", "swish")),
+        bool(gate_rank_major),
+    )
+    return y
 from sglang.srt.utils import (
     cdiv,
     cpu_has_amx_support,
@@ -446,8 +546,19 @@ class FusedRMSNormGated(nn.Module):
             return torch.ops.sgl_kernel.fused_rmsnorm_gated_cpu(
                 x, self.weight, g, self.eps
             )
-        else:
-            return rms_norm_gated(
+        if (
+            residual is None
+            and not prenorm
+            and self.bias is None
+            and self.hidden_size == 128
+            and not torch.is_grad_enabled()
+        ):
+            fast = rms_norm_gated_d128_cuda(
+                x, g, self.weight, self.eps, self.activation
+            )
+            if fast is not None:
+                return fast
+        return rms_norm_gated(
                 x,
                 g,
                 self.weight,

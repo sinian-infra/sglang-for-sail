@@ -2851,7 +2851,10 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_fused_decode_ready = True
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, defer_f_b: bool = False
+        self,
+        hidden_states: torch.Tensor,
+        defer_f_b: bool = False,
+        bfa_interleave_fn=None,
     ):
         if self.use_full_rank_gate:
             if self._bfa_scale is not None and hidden_states.dtype == torch.bfloat16:
@@ -2870,11 +2873,21 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                 f_a_end = qkvg_end + self._bfa_fa_size
-                f_a = fused[:, qkvg_end:f_a_end].contiguous()
+                if bfa_interleave_fn is not None:
+                    bfa_seq = bfa_interleave_fn(
+                        fused[:, qkvg_end : f_a_end + self._bfa_b_size]
+                    )
+                    f_a = bfa_seq[:, : self._bfa_fa_size].contiguous()
+                    beta = bfa_seq[
+                        :, self._bfa_fa_size : self._bfa_fa_size + self._bfa_b_size
+                    ]
+                else:
+                    f_a = fused[:, qkvg_end:f_a_end].contiguous()
+                    beta = fused[:, f_a_end : f_a_end + self._bfa_b_size]
                 forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
                 return (
                     fused[:, :qkv_end],
-                    fused[:, f_a_end : f_a_end + self._bfa_b_size],
+                    beta,
                     forget_gate,
                     fused[:, qkv_end:qkvg_end],
                 )
@@ -2899,8 +2912,15 @@ class KimiK3DeltaAttention(nn.Module):
                     f_a_end = qkvg_end + n_fa
                     qkv = fused_states[..., :qkv_end]
                     g_proj_states = fused_states[..., qkv_end:qkvg_end]
-                    f_a = fused_states[..., qkvg_end:f_a_end]
-                    beta = fused_states[..., f_a_end : f_a_end + n_b]
+                    if bfa_interleave_fn is not None:
+                        bfa_seq = bfa_interleave_fn(
+                            fused_states[..., qkvg_end : f_a_end + n_b]
+                        )
+                        f_a = bfa_seq[..., :n_fa]
+                        beta = bfa_seq[..., n_fa : n_fa + n_b]
+                    else:
+                        f_a = fused_states[..., qkvg_end:f_a_end]
+                        beta = fused_states[..., f_a_end : f_a_end + n_b]
                     forget_gate = gemm(f_a, self._bfa_f_b_w)
                     return qkv, beta, forget_gate, g_proj_states
 
@@ -2915,9 +2935,21 @@ class KimiK3DeltaAttention(nn.Module):
                     fused_states = self.fused_qkvg_proj.quant_method.apply(
                         self._qkvgbfa_layer, hidden_states, None
                     )
-                    qkv, g_proj_states, f_a, beta, _pad = torch.split(
-                        fused_states, self._qkvgbfa_sizes, dim=-1
-                    )
+                    if bfa_interleave_fn is not None:
+                        n_qkv, n_g, n_fa_s, n_b_s, _ = self._qkvgbfa_sizes
+                        qkv = fused_states[..., :n_qkv]
+                        g_proj_states = fused_states[..., n_qkv : n_qkv + n_g]
+                        bfa_seq = bfa_interleave_fn(
+                            fused_states[
+                                ..., n_qkv + n_g : n_qkv + n_g + n_fa_s + n_b_s
+                            ]
+                        )
+                        f_a = bfa_seq[..., :n_fa_s]
+                        beta = bfa_seq[..., n_fa_s : n_fa_s + n_b_s]
+                    else:
+                        qkv, g_proj_states, f_a, beta, _pad = torch.split(
+                            fused_states, self._qkvgbfa_sizes, dim=-1
+                        )
                     if _is_gfx95:  # AITER's tuned f_b GEMM reads f_a in place
                         gemm = kda_f_b_gemm_hip
                     # Fused KDA decode consumes f_a and applies f_b itself.
@@ -2925,7 +2957,8 @@ class KimiK3DeltaAttention(nn.Module):
                     return qkv, beta, forget_gate, g_proj_states
 
                 if (
-                    self._bfa_alt_stream is not None
+                    bfa_interleave_fn is None
+                    and self._bfa_alt_stream is not None
                     and get_is_capture_mode()
                     and 0 < hidden_states.shape[0] <= self._bfa_bs_limit
                 ):
@@ -2963,6 +2996,8 @@ class KimiK3DeltaAttention(nn.Module):
                 fused_states, _ = self.fused_qkvg_proj(hidden_states)
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 bfa = gemm(hidden_states, w)
+                if bfa_interleave_fn is not None:
+                    bfa = bfa_interleave_fn(bfa)
                 forget_gate = (
                     bfa[..., :n_fa]
                     if defer_f_b
@@ -2974,6 +3009,9 @@ class KimiK3DeltaAttention(nn.Module):
                 qkv, g_proj_states = torch.split(fused_states, self.split_sizes, dim=-1)
                 beta = self.b_proj(hidden_states)[0]
                 f_a = self.f_a_proj(hidden_states)[0]
+                if bfa_interleave_fn is not None:
+                    beta = bfa_interleave_fn(beta)
+                    f_a = bfa_interleave_fn(f_a)
                 forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
         else:
             fused_states = self.fused_qkvbfg_a_proj(hidden_states)
@@ -2991,26 +3029,72 @@ class KimiK3DeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
-        # Under interleave prefill CP the boundary gathers directly into
-        # sequence order when input_in_token_order is declared; standalone
-        # callers still pass rank-major shards.
+        cp_size = get_parallel().attn_cp_size
+        use_rank_major_kda = False
         if getattr(
             self, "_cp_input_in_sequence_order", False
         ) and is_interleave_extend(forward_batch):
-            gathered_rows = get_parallel().attn_cp_size * max(
+            gathered_rows = cp_size * max(
                 forward_batch.attn_cp_metadata.per_rank_actual_token
             )
         else:
             gathered_rows = hidden_states.shape[0]
-            hidden_states = cp_interleave_to_sequence_order(
-                hidden_states, forward_batch
-            )
+            hs_dtype = hidden_states.dtype
+            if (
+                is_sail()
+                and is_interleave_extend(forward_batch)
+                and not forward_batch.forward_mode.is_target_verify()
+                and forward_batch.attn_cp_metadata.gather_index is None
+                and int(forward_batch.attn_cp_metadata.total_seq_lens) == gathered_rows
+                and (
+                    forward_batch.global_num_token_non_padded_cpu is None
+                    or forward_batch.global_num_token_non_padded_cpu == gathered_rows
+                )
+                and forward_batch.mamba_track_mask is None
+                and not getattr(forward_batch, "mamba_prefill_track_mask_cpu", None)
+                and self.use_full_rank_gate
+                and self.o_norm.bias is None
+                and self.o_norm.activation in ("sigmoid", "silu", "swish")
+                and self.head_dim == 128
+                and not torch.is_grad_enabled()
+                and hs_dtype == torch.bfloat16
+                and cp_size > 1
+                and gathered_rows % cp_size == 0
+                and forward_batch.extend_seq_lens_cpu
+                and max(forward_batch.extend_seq_lens_cpu) >= 64
+            ):
+                from sglang.kernels.ops.attention.fla.fused_norm_gate import (
+                    _rms_norm_gated_d128_cuda_available,
+                )
+                from sglang.kernels.ops.mamba.causal_conv1d_triton import (
+                    _causal_conv1d_fwd_cuda_available,
+                )
+                from sglang.srt.model_executor.runner_utils.prefill_graph import (
+                    is_in_prefill_graph_scope,
+                )
+
+                use_rank_major_kda = (
+                    not is_in_prefill_graph_scope()
+                    and _causal_conv1d_fwd_cuda_available()
+                    and _rms_norm_gated_d128_cuda_available()
+                )
+            if not use_rank_major_kda:
+                hidden_states = cp_interleave_to_sequence_order(
+                    hidden_states, forward_batch
+                )
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
+        bfa_interleave_fn = (
+            (lambda t: cp_interleave_to_sequence_order(t, forward_batch))
+            if use_rank_major_kda
+            else None
+        )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, defer_f_b=defer_f_b
+                hidden_states,
+                defer_f_b=defer_f_b,
+                bfa_interleave_fn=bfa_interleave_fn,
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
@@ -3037,12 +3121,18 @@ class KimiK3DeltaAttention(nn.Module):
         if defer_f_b:
             self.attn._k3_deferred_f_b = True
 
-        core_attn_out = self.attn(
-            forward_batch,
-            mixed_qkv=mixed_qkv,
-            a=forget_gate,
-            b=beta,
-        )
+        if use_rank_major_kda:
+            self.attn._k3_qkv_cp_size = cp_size
+        try:
+            core_attn_out = self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=forget_gate,
+                b=beta,
+            )
+        finally:
+            if use_rank_major_kda:
+                self.attn._k3_qkv_cp_size = 1
 
         if fused_onorm:
             self.attn._k3_onorm_gate = None
@@ -3051,6 +3141,29 @@ class KimiK3DeltaAttention(nn.Module):
             self.attn._k3_deferred_f_b = False
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+            if (
+                is_interleave_extend(forward_batch)
+                and forward_batch.attn_cp_metadata.gather_index is None
+                and self.o_norm.bias is None
+                and self.head_dim == 128
+                and not torch.is_grad_enabled()
+            ):
+                from sglang.kernels.ops.attention.fla.fused_norm_gate import (
+                    rms_norm_gated_d128_cuda,
+                )
+
+                fused_interleaved = rms_norm_gated_d128_cuda(
+                    core_attn_out,
+                    norm_gate,
+                    self.o_norm.weight,
+                    self.o_norm.eps,
+                    self.o_norm.activation,
+                    cp_size=cp_size,
+                    out_tokens=gathered_rows,
+                    gate_rank_major=use_rank_major_kda,
+                )
+                if fused_interleaved is not None:
+                    return fused_interleaved
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
         # Back to the boundary's interleave rows before o_proj, whose input is
@@ -3583,7 +3696,8 @@ def _stage_facts(
             in_token_order=config.is_kda_layer(layer_idx)
             and get_parallel().cp_strategy == "zigzag",
             input_in_token_order=config.is_kda_layer(layer_idx)
-            and get_parallel().cp_strategy == "interleave",
+            and get_parallel().cp_strategy == "interleave"
+            and not is_sail(),
         ),
         declare_ffn(
             **ffn_ops,
@@ -3721,7 +3835,11 @@ class KimiK3DecoderLayer(nn.Module):
             else None
         )
         self._declare_stages(config, layer_idx, attn_bank)
-        if config.is_kda_layer(layer_idx) and get_parallel().cp_strategy == "interleave":
+        if (
+            config.is_kda_layer(layer_idx)
+            and get_parallel().cp_strategy == "interleave"
+            and not is_sail()
+        ):
             self.self_attn._cp_input_in_sequence_order = True
 
     def _declare_stages(self, config, layer_idx, attn_bank):

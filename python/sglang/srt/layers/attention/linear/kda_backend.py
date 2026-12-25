@@ -1148,6 +1148,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             and layer.q_dim == layer.k_dim == layer.v_dim
             else 0
         )
+        qkv_cp_size = int(getattr(layer, "_k3_qkv_cp_size", 1) or 1)
         conv_output = causal_conv1d_fn(
             mixed_qkv.transpose(0, 1),
             layer.conv_weights,
@@ -1159,6 +1160,7 @@ class KDAAttnBackend(MambaAttnBackendBase):
             query_start_loc=self.forward_metadata.query_start_loc,
             seq_lens_cpu=forward_batch.extend_seq_lens_cpu,
             output_split_size=split_size,
+            rank_major_cp_size=qkv_cp_size,
         )
         if split_size:
             return conv_output.unbind(0)

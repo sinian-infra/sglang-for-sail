@@ -11,8 +11,26 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.fused_op import BaseFusedOp
-from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.kernels.jit.utils import cache_once, is_arch_support_pdl, load_jit
 from sglang.kernels.spec import KernelBackend
+
+
+@cache_once
+def _jit_causal_conv1d_fwd_module():
+    return load_jit(
+        "causal_conv1d_fwd_w4_bf16_v3",
+        cuda_files=["mamba/causal_conv1d_fwd.cuh"],
+        cuda_wrappers=[("run", "CausalConv1dFwdKernel::run")],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
+def _causal_conv1d_fwd_cuda_available() -> bool:
+    try:
+        _jit_causal_conv1d_fwd_module()
+        return True
+    except Exception:
+        return False
 
 PAD_SLOT_ID = -1
 
@@ -484,8 +502,12 @@ def _causal_conv1d_fn_triton(
     if isinstance(activation, bool) and activation:
         activation = "silu"
 
+    rank_major_cp_size = int(kwargs.pop("rank_major_cp_size", 1) or 1)
+    logical_tokens = kwargs.pop("logical_tokens", None)
+
     is_channel_last = (x.stride(0) == 1) & (x.stride(1) > 1)
-    dim, cu_seqlen = x.shape
+    dim, in_seqlen = x.shape
+    cu_seqlen = int(logical_tokens) if logical_tokens is not None else in_seqlen
     if output_split_size:
         if output_split_size < 0 or dim % output_split_size:
             raise ValueError("output_split_size must be positive and divide dim")
@@ -494,6 +516,8 @@ def _causal_conv1d_fn_triton(
             dtype=x.dtype,
             device=x.device,
         )
+    elif cu_seqlen != in_seqlen or (is_channel_last and x.stride(1) != dim):
+        out = x.new_empty((cu_seqlen, dim)).transpose(0, 1)
     else:
         out = torch.empty_like(x)
     _, width = weight.shape
@@ -560,6 +584,56 @@ def _causal_conv1d_fn_triton(
         assert weight.stride(1) == 1
         assert (dim, width) == weight.shape
         assert is_channel_last, "Need to run in channel-last layout"
+
+    if (
+        block_table is None
+        and is_channel_last
+        and width == 4
+        and dim % 8 == 0
+        and x.dtype == torch.bfloat16
+        and weight.dtype in (torch.float32, torch.bfloat16)
+        and weight.stride(1) == 1
+        and (bias is None or (bias.dtype in (torch.float32, torch.bfloat16) and bias.is_contiguous()))
+        and (conv_states is None or conv_states.dtype == torch.bfloat16)
+        and (output_split_size == 0 or output_split_size % 8 == 0)
+        and (out.dim() == 2 or output_split_size > 0)
+        and query_start_loc is not None
+        and query_start_loc.dtype == torch.int32
+        and (cache_indices is None or cache_indices.dtype == torch.int32)
+        and seq_lens_cpu
+        and max(seq_lens_cpu) >= 64
+        and _causal_conv1d_fwd_cuda_available()
+    ):
+        empty_f32 = x.new_empty(0, dtype=torch.float32)
+        empty_bf16 = x.new_empty(0, dtype=torch.bfloat16)
+        empty_i32 = x.new_empty(0, dtype=torch.int32)
+        empty_u8 = x.new_empty(0, dtype=torch.uint8)
+        has_init_flag = has_initial_state is not None
+        init_u8 = (
+            has_initial_state.to(torch.uint8) if has_init_flag else empty_u8
+        )
+        _jit_causal_conv1d_fwd_module().run(
+            x,
+            weight,
+            bias if bias is not None else empty_f32,
+            conv_states if conv_states is not None else empty_bf16,
+            cache_indices if cache_indices is not None else empty_i32,
+            init_u8,
+            query_start_loc,
+            out,
+            int(max(seq_lens_cpu)),
+            int(pad_slot_id if pad_slot_id is not None else -1),
+            int(output_split_size),
+            bool(activation in ["silu", "swish"]),
+            bool(bias is not None),
+            bool(conv_states is not None and cache_indices is not None),
+            bool(has_init_flag),
+            int(rank_major_cp_size),
+        )
+        return out
+    assert rank_major_cp_size <= 1, (
+        "rank_major_cp_size > 1 requires the CUDA causal_conv1d_fwd fast path"
+    )
 
     def grid(META):
         if block_table is not None:
