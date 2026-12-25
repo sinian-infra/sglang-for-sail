@@ -2818,6 +2818,8 @@ class Envs:
     # -11.7% 64K prefill TTFT); small-M decode-only workloads may see higher
     # TPOT than BF16.
     SGLANG_SAIL_KIMI_DENSE_W8A8 = EnvBool(False)
+    # Use vectorized SM8x/SM89 CUDA attention-residual aggregation kernel.
+    SGLANG_ATTN_RES_SM8X_CUDA = EnvBool(True)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
     # Repack MXFP4 MoE weights into the INT4 layout consumed by the PPU
     # DeepGEMM W4A16 kernel. This is distinct from native MXFP4 W4A4.

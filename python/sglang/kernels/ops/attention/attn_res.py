@@ -329,6 +329,29 @@ def _aggregate_sm8x_kernel(
     )
 
 
+@cache_once
+def _jit_fused_sm8x_module() -> Module:
+    return load_jit(
+        _make_name("fused_sm8x_v3"),
+        cuda_files=["kimi_k3/attn_res/fused_sm8x.cuh"],
+        cuda_wrappers=[("run", "sglang::AttnResSm8xKernel::run")],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
+    )
+
+
+def _use_cuda_sm8x_attn_res(prefix_sum: torch.Tensor) -> bool:
+    from sglang.srt.environ import envs
+
+    if not envs.SGLANG_ATTN_RES_SM8X_CUDA.get():
+        return False
+    return (
+        prefix_sum.dtype == torch.bfloat16
+        and prefix_sum.shape[1] >= 256
+        and prefix_sum.shape[1] % 16 == 0
+        and prefix_sum.is_cuda
+    )
+
+
 def attn_res_fused_sm8x(
     prefix_sum: torch.Tensor,
     bank: torch.Tensor,
@@ -339,8 +362,8 @@ def attn_res_fused_sm8x(
     delta: torch.Tensor | None = None,
     write_bank_row: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Aggregate, normalize and optionally snapshot a 7168-wide SM8x prefix."""
-    assert prefix_sum.shape[1] == 7168
+    """Aggregate, normalize and optionally snapshot a wide SM8x prefix."""
+    assert prefix_sum.shape[1] >= 256
     assert bank.ndim == 3 and bank.shape[0] == prefix_sum.shape[0]
     assert bank.shape[2] == prefix_sum.shape[1]
     assert 0 <= nvb <= bank.shape[1]
@@ -353,10 +376,30 @@ def attn_res_fused_sm8x(
     T, H = prefix_sum.shape
     out = torch.empty_like(prefix_sum)
     prefix = torch.empty_like(prefix_sum) if delta is not None else prefix_sum
+    if _use_cuda_sm8x_attn_res(prefix_sum) and (
+        delta is None or delta.dtype == torch.bfloat16
+    ) and bank.dtype == torch.bfloat16 and cw.dtype == torch.bfloat16 and out_weight.dtype == torch.bfloat16:
+        _jit_fused_sm8x_module().run(
+            prefix_sum,
+            prefix_sum if delta is None else delta,
+            prefix,
+            bank,
+            cw,
+            out_weight,
+            out,
+            prefix_sum.stride(0),
+            0 if delta is None else delta.stride(0),
+            bank.stride(0),
+            bank.stride(1),
+            out.stride(0),
+            nvb,
+            float(eps),
+            delta is not None,
+            write_bank_row,
+        )
+        return out, prefix
     block_rows = 1 if T >= 256 or nvb <= 1 else 4
-    num_warps = 8 if block_rows > 1 else 4
-    if T >= 256 and (nvb >= 4 or nvb == 1):
-        num_warps = 8
+    num_warps = 8 if (block_rows > 1 or T >= 256) else 4
     _aggregate_sm8x_kernel[(T,)](
         prefix_sum,
         prefix_sum if delta is None else delta,
