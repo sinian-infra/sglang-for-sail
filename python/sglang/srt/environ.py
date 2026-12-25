@@ -1856,6 +1856,9 @@ class Envs:
     # Exceeding the threshold prints (rank, tile, epoch, peer, observed) and calls
     # __trap() instead of hanging silently. Set <= 0 to disable timeout trapping.
     SGLANG_SAIL_IPC_SYNC_TIMEOUT_MS = EnvInt(3_600_000)
+    # Overlap MLA output-gate projection (g_proj) on gate_alt_stream during
+    # eager prefill across KV gather + DSA indexer/top-k.
+    SGLANG_SAIL_MLA_EAGER_GATE_OVERLAP = EnvBool(True)
 
     # ===================================================================
     # RoPE cache

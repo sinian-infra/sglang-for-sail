@@ -25,11 +25,11 @@ _is_npu = is_npu()
 def _jit_mla_output_gate_module() -> Module:
     args = make_cpp_args(_THREADS, is_arch_support_pdl())
     return load_jit(
-        "kimi_k3_mla_output_gate_" + str(_THREADS),
+        "kimi_k3_mla_output_gate_v2_" + str(_THREADS),
         *args,
         cuda_files=["kimi_k3/mla_output_gate.cuh"],
         cuda_wrappers=[("run", f"MlaOutputGateKernel<{args}>::run")],
-        extra_cuda_cflags=["-O3"],
+        extra_cuda_cflags=["-O3", "--use_fast_math"],
     )
 
 

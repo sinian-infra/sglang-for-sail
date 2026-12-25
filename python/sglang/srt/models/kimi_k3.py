@@ -3509,9 +3509,12 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        self._eager_gate_out = None
+        self._eager_gate_event = None
+        if self._gate_alt_stream is None:
+            return
         if (
-            self._gate_alt_stream is not None
-            and get_is_capture_mode()
+            get_is_capture_mode()
             # Keep the fork and join within one capture segment.
             and not is_in_breakable_cuda_graph()
             and (0 < hidden_states.shape[0] <= self._gate_bs_limit)
@@ -3519,8 +3522,36 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
             alt = self._gate_alt_stream
             alt.wait_stream(torch.cuda.current_stream())
             self._gate_pending_stream = alt
+        elif (
+            is_sail()
+            and envs.SGLANG_SAIL_MLA_EAGER_GATE_OVERLAP.get()
+            and not get_is_capture_mode()
+            and not is_in_breakable_cuda_graph()
+            and hidden_states.shape[0] >= 1024
+            and hidden_states.shape[0] % 256 == 0
+        ):
+            from sglang.srt.layers import deep_gemm_wrapper
+
+            alt = self._gate_alt_stream
+            total_sms = torch.cuda.get_device_properties(
+                hidden_states.device
+            ).multi_processor_count
+            gate_sms = min(16, max(8, total_sms // 2))
+            alt.wait_stream(torch.cuda.current_stream())
+            with (
+                torch.cuda.stream(alt),
+                deep_gemm_wrapper.configure_deep_gemm_num_sms(gate_sms),
+            ):
+                self._eager_gate_out, _ = self.g_proj(hidden_states)
+                self._eager_gate_event = alt.record_event()
 
     def _compute_output_gate(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "_eager_gate_event", None) is not None:
+            ev, gate = self._eager_gate_event, self._eager_gate_out
+            self._eager_gate_event = None
+            self._eager_gate_out = None
+            torch.cuda.current_stream().wait_event(ev)
+            return gate
         alt = self._gate_pending_stream
         self._gate_pending_stream = None
         pre = self.__dict__.get("_mono_pre") if _is_gfx95 else None
@@ -3544,9 +3575,15 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
         if self.use_output_gate:
             self._gate_hidden_states = hidden_states
             self._fork_output_gate(hidden_states)
-        return super().forward(
-            positions, hidden_states, forward_batch, zero_allocator, **kwargs
-        )
+        try:
+            return super().forward(
+                positions, hidden_states, forward_batch, zero_allocator, **kwargs
+            )
+        finally:
+            if getattr(self, "_eager_gate_event", None) is not None:
+                torch.cuda.current_stream().wait_event(self._eager_gate_event)
+                self._eager_gate_event = None
+                self._eager_gate_out = None
 
     def forward_pre_o_proj(
         self,

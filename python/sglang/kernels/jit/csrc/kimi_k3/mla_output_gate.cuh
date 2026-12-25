@@ -28,7 +28,7 @@ template <int kThreads, bool kUsePDL>
 __global__ void mla_output_gate_kernel(const MlaOutputGateParams __grid_constant__ params) {
   using namespace device;
 
-  constexpr int kVecN = 4;
+  constexpr int kVecN = 8;
   using vec_bf16_t = AlignedVector<bf16_t, kVecN>;
 
   const uint32_t v = blockIdx.x * kThreads + threadIdx.x;
@@ -44,7 +44,11 @@ __global__ void mla_output_gate_kernel(const MlaOutputGateParams __grid_constant
     // Match torch.sigmoid(bf16): fp32 sigmoid, round to bf16, then the bf16
     // multiply upcasts both operands to fp32 and rounds once more.
     const float g = cast<fp32_t>(gv[i]);
-    const bf16_t s = cast<bf16_t>(activation::sigmoid<false>(g));
+#if defined(__HGGC_ARCH__)
+    const bf16_t s = cast<bf16_t>(__ppu_sgmdf(g));
+#else
+    const bf16_t s = cast<bf16_t>(__fdividef(1.0f, 1.0f + __expf(-g)));
+#endif
     ov[i] = cast<bf16_t>(cast<fp32_t>(xv[i]) * cast<fp32_t>(s));
   }
   ov.store(params.out, v);
@@ -71,11 +75,14 @@ struct MlaOutputGateKernel {
     RuntimeCheck(N % 8 == 0, "numel must be divisible by 8");
     if (N == 0) return;
 
+    auto tv_ptr = []<typename T>(const tvm::ffi::TensorView& tv) -> T* {
+      return reinterpret_cast<T*>(static_cast<char*>(tv.data_ptr()) + tv.byte_offset());
+    };
     const auto params = MlaOutputGateParams{
-        .x = static_cast<const bf16_t*>(x.data_ptr()),
-        .gate = static_cast<const bf16_t*>(gate.data_ptr()),
-        .out = static_cast<bf16_t*>(out.data_ptr()),
-        .n_vecs = N / 4,
+        .x = tv_ptr.template operator()<const bf16_t>(x),
+        .gate = tv_ptr.template operator()<const bf16_t>(gate),
+        .out = tv_ptr.template operator()<bf16_t>(out),
+        .n_vecs = N / 8,
     };
     const uint32_t n_blocks = (params.n_vecs + kThreads - 1) / kThreads;
     LaunchKernel(n_blocks, kThreads, device.unwrap()).enable_pdl(kUsePDL)(kernel, params);
