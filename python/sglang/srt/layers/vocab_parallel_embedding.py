@@ -477,6 +477,7 @@ class VocabParallelEmbedding(torch.nn.Module):
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel
+
         if self._use_triton_embedding(input_):
             with symm_alloc:
                 output_parallel = fused_vocab_parallel_embedding(
@@ -491,6 +492,7 @@ class VocabParallelEmbedding(torch.nn.Module):
             if self.output_dtype is not None:
                 output_parallel = output_parallel.to(self.output_dtype)
             return output_parallel
+
         # Map out-of-shard ids to index 0, gather, then zero those rows.
         masked_input, input_mask = get_masked_input_and_mask(
             input_,
@@ -527,6 +529,75 @@ class VocabParallelEmbedding(torch.nn.Module):
                 # Reduce across all the model parallel GPUs.
                 output_parallel = tensor_model_parallel_all_reduce(output_parallel)
         return output_parallel
+
+    def forward_cp_sharded(self, input_: torch.Tensor, forward_batch):
+        """Embed only this rank's CP-sharded output directly when CP is active.
+
+        - When tp_size == 1: shard input_ids first and embed only 1/cp_size tokens.
+        - When vocabulary is sharded across tp_group == attn_cp_group (interleave CP):
+          reorder input_ids into rank-major CP shard order, embed the local vocabulary
+          shard, and ReduceScatter directly onto [local_rows, embedding_dim], avoiding
+          both the full-sequence AllReduce and the post-embedding shard copy.
+        """
+        if input_.ndim != 1 or get_attn_tp_context().input_scattered:
+            return None
+        from sglang.srt.layers.cp.interleave import InterleaveContextParallelMetadata
+        from sglang.srt.layers.cp.utils import cp_shard_hidden_states, is_cp_active
+
+        if not is_cp_active(forward_batch):
+            return None
+        if self.tp_size == 1:
+            return self.forward(cp_shard_hidden_states(input_, forward_batch))
+        if self.use_attn_tp_group:
+            return None
+        parallel = get_parallel()
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if not (
+            isinstance(metadata, InterleaveContextParallelMetadata)
+            and parallel.tp_size == parallel.attn_cp_size > 1
+            and parallel.tp_group.ranks == parallel.attn_cp_group.ranks
+        ):
+            return None
+
+        cp_size = parallel.attn_cp_size
+        cp_rank = parallel.attn_cp_rank
+        total_tokens = int(metadata.total_seq_lens)
+        physical_rank_len = max(metadata.per_rank_actual_token)
+        out_dtype = self.output_dtype or self.weight.dtype
+        if physical_rank_len == 0:
+            return torch.empty(
+                (0, self.embedding_dim), dtype=out_dtype, device=input_.device
+            )
+
+        live_ids = input_[:total_tokens]
+        maybe_detect_oob(
+            live_ids, 0, self.num_embeddings, "VocabParallelEmbedding input id"
+        )
+        total_physical = cp_size * physical_rank_len
+        if total_tokens == total_physical:
+            rank_major_ids = (
+                live_ids.view(physical_rank_len, cp_size).T.contiguous().view(-1)
+            )
+        else:
+            padded_ids = input_.new_zeros(total_physical)
+            if total_tokens > 0:
+                padded_ids[:total_tokens] = live_ids
+            rank_major_ids = (
+                padded_ids.view(physical_rank_len, cp_size).T.contiguous().view(-1)
+            )
+
+        partial = self._embed_local_shard(rank_major_ids)
+        with use_symmetric_memory(
+            parallel.tp_group, disabled=not is_allocation_symmetric()
+        ):
+            sharded_out = partial.new_empty((physical_rank_len, self.embedding_dim))
+        parallel.tp_group.reduce_scatter_tensor(sharded_out, partial)
+
+        logical_lens = metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        local_logical_len = int(logical_lens[cp_rank])
+        if local_logical_len < physical_rank_len:
+            sharded_out[local_logical_len:].zero_()
+        return sharded_out
 
     def extra_repr(self) -> str:
         s = f"num_embeddings={self.num_embeddings_per_partition}"

@@ -1845,8 +1845,11 @@ class Envs:
     SGLANG_ENABLE_PCIE_IPC_ALLREDUCE = EnvBool(False)
     SGLANG_PCIE_IPC_MAX_NUMEL = EnvInt(0)
     # Lock-free symmetric IPC AllReduce / AllGather / ReduceScatter fast path
-    # for small/medium intra-node decode collectives (world_size 2..16) on Sail/PPU.
+    # for intra-node collectives (world_size 2..16) on Sail/PPU.
     SGLANG_OPT_SAIL_IPC_COLLECTIVES = EnvBool(True)
+    # Per-rank shard cap (bytes) for Sail IPC AllGather / ReduceScatter.
+    # Defaults to 256 KiB where 1-hop PCIe IPC outperforms PCCL RING_LL on PPU.
+    SGLANG_SAIL_IPC_MAX_SHARD_BYTES = EnvInt(262144)
     # Bounded spin-wait timeout (milliseconds) in Sail IPC peer synchronization.
     # Allow for cold DeepGEMM precompilation on the first local rank while
     # other ranks wait in a collective.
@@ -2821,6 +2824,9 @@ class Envs:
     # Use native SAIL BF16 DeepSelect for RAGGED DSA top-k (avoids BF16->FP32
     # cast and ~5.8x faster than fast_topk_transform_ragged_fused).
     SGLANG_SAIL_DSA_RAGGED_BF16_TOPK = EnvBool(True)
+    # Fuse Kimi-K3 BF16 row-parallel projections (KDA o_proj / Dense down_proj)
+    # with intra-node CP interleave ReduceScatter via DeepGEMM on SM89 PPU.
+    SGLANG_SAIL_K3_FUSED_O_PROJ_RS = EnvBool(True)
     # Overlap replicated shared_experts with DeepEP dispatch/combine windows on SAIL.
     SGLANG_SAIL_K3_DEEPEP_SHARED_OVERLAP = EnvBool(True)
     # Enable concurrent side-stream shared_experts SBO during SAIL prefill.

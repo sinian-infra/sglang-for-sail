@@ -96,6 +96,13 @@ class UnreducedOutput(msgspec.Struct, frozen=True):
         return self.group.all_reduce(self.partial)
 
 
+class PreReducedShard(msgspec.Struct, frozen=True):
+    """A producer contribution whose compute already fused its ReduceScatter
+    onto this rank's contiguous shard."""
+
+    value: torch.Tensor
+
+
 class DeferredFinalize(msgspec.Struct, frozen=True):
     """A layer output that still owes work only its producer knows how to do (a
     MoE's finalize and sum), left for the next layer's input or for a terminal

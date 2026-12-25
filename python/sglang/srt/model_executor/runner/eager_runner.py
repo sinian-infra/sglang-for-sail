@@ -45,7 +45,7 @@ from sglang.srt.model_executor.forward_context import (
     get_req_to_token_pool,
     get_token_to_kv_pool,
 )
-from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.model_executor.model_interfaces import prepare_language_model_inputs
 from sglang.srt.model_executor.runner.base_runner import BaseRunner
 from sglang.srt.model_executor.runner_utils.shared_read_event import (
@@ -177,7 +177,9 @@ class EagerRunner(BaseRunner):
         """Copy the live batch into the fixed-max eager static buffers (sliced to
         this batch's shape) — the eager counterpart of the cuda-graph runners'
         load_batch."""
-        if envs.SGLANG_EAGER_INPUT_NO_COPY.get():
+        if envs.SGLANG_EAGER_INPUT_NO_COPY.get() or (
+            _is_sail and not envs.SGLANG_EAGER_INPUT_NO_COPY.is_set()
+        ):
             return replace(forward_batch)
         raw_bs = forward_batch.batch_size
         if forward_batch.input_ids is not None:
@@ -389,30 +391,49 @@ class EagerRunner(BaseRunner):
         )
         model_kwargs["input_embeds"] = input_embeds
 
+        pre_sharded_embeds = None
         if prepare_inputs := getattr(model, "prepare_cp_inputs", None):
             input_embeds, positions, model_kwargs = prepare_inputs(
                 forward_batch, **model_kwargs
             )
+            pre_sharded_embeds = model_kwargs.pop("_pre_sharded_input_embeds", None)
         else:
             if input_embeds is None:
-                input_embeds = model.get_input_embeddings()(input_ids)
+                embed_mod = model.get_input_embeddings()
+                spec_info = getattr(forward_batch, "spec_info", None)
+                if (
+                    getattr(spec_info, "hidden_states", None) is None
+                    and (embed_cp_fn := getattr(embed_mod, "forward_cp_sharded", None))
+                    is not None
+                ):
+                    pre_sharded_embeds = embed_cp_fn(input_ids, forward_batch)
+                if pre_sharded_embeds is None:
+                    input_embeds = embed_mod(input_ids)
             positions = forward_batch.positions
             model_kwargs = {}
             if (pp_proxy_tensors := kwargs.get("pp_proxy_tensors")) is not None:
                 model_kwargs["pp_proxy_tensors"] = pp_proxy_tensors
 
+        body = model.model
+        if hasattr(body, "logits_processor"):
+            # A multimodal wrapper exposes its causal LM as `.model`; run
+            # that LM's text body, as the gather/logits tail below does.
+            body = body.model
+        shard_input_ids = (
+            None
+            if pre_sharded_embeds is not None
+            and getattr(body, "ignores_input_ids_when_embeds_given", False)
+            else input_ids
+        )
+
         with cp_shard_model_inputs(
             input_embeds,
             positions,
             forward_batch,
-            input_ids,
+            shard_input_ids,
+            pre_sharded_hidden_states=pre_sharded_embeds,
         ) as (sharded_input_embeds, sharded_positions, model_input_ids):
             model_kwargs["input_embeds"] = sharded_input_embeds
-            body = model.model
-            if hasattr(body, "logits_processor"):
-                # A multimodal wrapper exposes its causal LM as `.model`; run
-                # that LM's text body, as the gather/logits tail below does.
-                body = body.model
             hidden_states = body(
                 model_input_ids,
                 sharded_positions,
@@ -433,6 +454,52 @@ class EagerRunner(BaseRunner):
         aux_hidden_states = None
         if getattr(model, "capture_aux_hidden_states", False):
             hidden_states, aux_hidden_states = hidden_states
+
+        if (
+            aux_hidden_states is None
+            and isinstance(hidden_states, torch.Tensor)
+            and hidden_states.ndim == 2
+            and forward_batch.capture_hidden_mode == CaptureHiddenMode.NULL
+            and forward_batch.forward_mode.is_extend()
+            and not forward_batch.forward_mode.is_target_verify()
+            and not forward_batch.forward_mode.is_draft_extend_v2()
+            and not forward_batch.forward_mode.is_dllm_extend()
+            and getattr(forward_batch, "_original_forward_mode", None)
+            != ForwardMode.IDLE
+            and forward_batch.token_indices_to_pool is None
+            and forward_batch.multi_item_delimiter_indices is None
+        ):
+            from sglang.srt.layers import layernorm_sp
+            from sglang.srt.layers.logits_processor import (
+                LogitsMetadata,
+                extend_reads_input_logprobs,
+            )
+
+            logits_proc = model.logits_processor
+            try_last_fn = getattr(get_cp_strategy(), "try_gather_last_tokens", None)
+            if (
+                try_last_fn is not None
+                and not layernorm_sp.layernorm_sp_enabled()
+                and not getattr(
+                    logits_proc, "do_tensor_parallel_all_gather_dp_attn", False
+                )
+                and getattr(logits_proc, "expected_aux_hidden_states", None) is None
+                and not extend_reads_input_logprobs(forward_batch)
+            ):
+                pruned_hidden = try_last_fn(hidden_states, forward_batch)
+                if pruned_hidden is not None:
+                    logits_meta = LogitsMetadata.from_forward_batch(forward_batch)
+                    logits_meta.verify_vocab_shards = logits_proc._batch_vocab_shards(
+                        forward_batch
+                    )
+                    logits_meta.pruned_to_last_tokens = True
+                    return logits_proc(
+                        input_ids,
+                        pruned_hidden,
+                        model.lm_head,
+                        logits_meta,
+                        None,
+                    )
 
         stream = torch.cuda.current_stream()
         hidden_states = cp_gather_after_forward(hidden_states, forward_batch, stream)

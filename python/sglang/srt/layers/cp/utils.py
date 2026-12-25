@@ -436,14 +436,19 @@ def cp_shard_model_inputs(
     complete_position_ids: Any,
     forward_batch,
     complete_input_ids: Optional[Any] = None,
+    *,
+    pre_sharded_hidden_states: Optional[Any] = None,
 ):
     """Restore the shared batch so logits processing keeps full-batch metadata."""
     assert is_cp_active(forward_batch)
-    sharded_hidden_states = (
-        cp_shard_hidden_states(complete_hidden_states, forward_batch)
-        if complete_hidden_states is not None
-        else None
-    )
+    if pre_sharded_hidden_states is not None:
+        sharded_hidden_states = pre_sharded_hidden_states
+    else:
+        sharded_hidden_states = (
+            cp_shard_hidden_states(complete_hidden_states, forward_batch)
+            if complete_hidden_states is not None
+            else None
+        )
     sharded_positions = cp_shard_position_ids(complete_position_ids, forward_batch)
     model_input_ids = (
         cp_shard_hidden_states(complete_input_ids, forward_batch)

@@ -24,6 +24,7 @@ from sglang.kernels.ops.communication.sail_ipc_collectives import (
     REDUCE_DTYPE_TO_TAG,
     is_supported_world_size,
     load_sail_ipc_allgather,
+    load_sail_ipc_allgather_interleaved,
     load_sail_ipc_allreduce,
     load_sail_ipc_reduce_scatter,
     select_threads,
@@ -131,14 +132,15 @@ class SailIpcWorkspace:
                         preload_fn()
                     self.pointer = self.lib.cudaMalloc(self.workspace_bytes)
                     self.lib.cudaMemset(self.pointer, 0, self.workspace_bytes)
-                    # Preallocate 256B-aligned staging buffers outside capture
-                    # so unaligned views require zero allocations during CUDA
-                    # Graph capture.
+                    # Preallocate small 256B-aligned staging buffers outside capture
+                    # for decode CUDA graph capture; allocate larger prefill staging
+                    # buffers lazily only if an unaligned view actually arrives.
+                    eager_stage_bytes = min(self.slot_stride_bytes, 4 * 1024 * 1024)
                     self._stage_in = torch.empty(
-                        self.slot_stride_bytes, dtype=torch.uint8, device=self.device
+                        eager_stage_bytes, dtype=torch.uint8, device=self.device
                     )
                     self._stage_out = torch.empty(
-                        self.slot_stride_bytes, dtype=torch.uint8, device=self.device
+                        eager_stage_bytes, dtype=torch.uint8, device=self.device
                     )
                     # Ensure asynchronous default-stream zeroing of flags/epochs
                     # completes before publishing IPC handles to peers.
@@ -237,6 +239,12 @@ class SailIpcWorkspace:
     def stage_input(self, t: torch.Tensor) -> torch.Tensor:
         if t.data_ptr() % 16 == 0:
             return t
+        if self._stage_in is None or self._stage_in.nbytes < t.nbytes:
+            self._stage_in = torch.empty(
+                max(t.nbytes, self.max_shard_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            )
         buf = self._stage_in[: t.nbytes].view(t.dtype).view(t.shape)
         buf.copy_(t)
         return buf
@@ -244,6 +252,12 @@ class SailIpcWorkspace:
     def stage_output(self, t: torch.Tensor) -> Tuple[torch.Tensor, bool]:
         if t.data_ptr() % 16 == 0:
             return t, False
+        if self._stage_out is None or self._stage_out.nbytes < t.nbytes:
+            self._stage_out = torch.empty(
+                max(t.nbytes, self.max_shard_bytes),
+                dtype=torch.uint8,
+                device=self.device,
+            )
         return self._stage_out[: t.nbytes].view(t.dtype).view(t.shape), True
 
     def _sync_timeout_ms(self) -> int:
@@ -254,6 +268,18 @@ class SailIpcWorkspace:
     def all_gather(self, output: torch.Tensor, input_: torch.Tensor) -> None:
         threads = select_threads(input_.nbytes)
         mod = load_sail_ipc_allgather(self.world_size, self.tiles, threads)
+        mod.run(
+            input_,
+            output,
+            self.peers,
+            self.rank,
+            self.slot_stride_bytes,
+            self._sync_timeout_ms(),
+        )
+
+    def all_gather_interleaved(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        threads = select_threads(input_.nbytes)
+        mod = load_sail_ipc_allgather_interleaved(self.world_size, self.tiles, threads)
         mod.run(
             input_,
             output,
@@ -366,10 +392,22 @@ class SailIpcCollectiveManager:
 
     def __init__(
         self,
-        max_shard_bytes: int = MAX_SHARD_BYTES,
+        max_shard_bytes: Optional[int] = None,
         max_allreduce_bytes: int = MAX_ALLREDUCE_BYTES,
         tiles: int = DEFAULT_TILES,
     ):
+        if max_shard_bytes is None:
+            configured = int(envs.SGLANG_SAIL_IPC_MAX_SHARD_BYTES.get())
+            if not envs.SGLANG_SAIL_IPC_MAX_SHARD_BYTES.is_set():
+                try:
+                    total_mem = torch.cuda.get_device_properties(
+                        torch.cuda.current_device()
+                    ).total_memory
+                    if total_mem < 32 * (1024**3):
+                        configured = min(configured, MAX_SHARD_BYTES)
+                except Exception:
+                    configured = MAX_SHARD_BYTES
+            max_shard_bytes = configured
         self.max_shard_bytes = max_shard_bytes
         self.max_allreduce_bytes = max_allreduce_bytes
         self.tiles = tiles
@@ -471,6 +509,39 @@ class SailIpcCollectiveManager:
         in_buf = ws.stage_input(input_)
         out_buf, staged_out = ws.stage_output(output)
         ws.all_gather(out_buf, in_buf)
+        if staged_out:
+            output.copy_(out_buf)
+        return True
+
+    def try_all_gather_interleaved(
+        self, group, output: torch.Tensor, input_: torch.Tensor
+    ) -> bool:
+        if not (_is_sail and envs.SGLANG_OPT_SAIL_IPC_COLLECTIVES.get()):
+            return False
+        world_size = group.world_size
+        if not is_supported_world_size(world_size):
+            return False
+        if not (
+            _is_eligible_buffer(input_)
+            and _is_eligible_buffer(output)
+            and input_.ndim >= 2
+            and output.ndim == input_.ndim
+            and input_.shape[1:] == output.shape[1:]
+            and input_.dtype == output.dtype
+            and input_.device == output.device
+            and input_.nbytes <= self.max_shard_bytes
+            and 0 < output.shape[0] <= world_size * input_.shape[0]
+        ):
+            return False
+        row_bytes = input_.nbytes // input_.shape[0]
+        if row_bytes <= 0 or row_bytes % 16 != 0:
+            return False
+        ws = self._get_workspace("all_gather", group, input_.device)
+        if ws is None:
+            return False
+        in_buf = ws.stage_input(input_)
+        out_buf, staged_out = ws.stage_output(output)
+        ws.all_gather_interleaved(out_buf, in_buf)
         if staged_out:
             output.copy_(out_buf)
         return True

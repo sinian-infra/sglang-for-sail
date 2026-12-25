@@ -47,6 +47,7 @@ from sglang.srt.layers.layer_boundary.ops import (
     to_dp_local,
 )
 from sglang.srt.layers.layer_boundary.output import (
+    PreReducedShard,
     UnreducedOutput,
 )
 from sglang.srt.layers.layer_boundary.residual import bind_update
@@ -655,7 +656,7 @@ class FfnExit:
     def finish(self, hidden_states: torch.Tensor):
         """Complete or carry this output, preserving its producer update."""
         residual = self._stream.residual
-        if not isinstance(hidden_states, torch.Tensor):
+        if not isinstance(hidden_states, (torch.Tensor, PreReducedShard)):
             # A deferred MoE finalize handoff, consumed by the next attention input.
             assert self.defer_moe_finalize, "unrequested deferred MoE handoff"
         else:

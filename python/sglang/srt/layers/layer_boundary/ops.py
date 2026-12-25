@@ -59,6 +59,7 @@ from sglang.srt.layers.layer_boundary.layout import (
     _sum_group,
     moe_cp_gathered_rows,
 )
+from sglang.srt.layers.layer_boundary.output import PreReducedShard
 from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
 from sglang.srt.layers.moe.utils import sum_post_experts_output
@@ -67,11 +68,16 @@ from sglang.srt.runtime_context import get_exec, get_parallel
 
 
 def tp_reduce_scatter(
-    hidden_states: torch.Tensor,
+    hidden_states: Union[torch.Tensor, PreReducedShard],
     residual: Optional[torch.Tensor],
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Complete a TP sum onto each rank's token slice."""
     parallel = get_parallel()
+    if isinstance(hidden_states, PreReducedShard):
+        output = hidden_states.value
+        if residual is not None:
+            residual = residual.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        return output, residual
     if hidden_states.shape[0] == 0:
         return hidden_states, hidden_states
     assert hidden_states.shape[0] % parallel.tp_size == 0, (
@@ -154,8 +160,12 @@ def attn_tp_reduce_scatter(
     return local_hidden_states
 
 
-def attn_cp_interleave_reduce_scatter(hidden_states: torch.Tensor):
+def attn_cp_interleave_reduce_scatter(
+    hidden_states: Union[torch.Tensor, PreReducedShard],
+):
     """Sum rank-major output onto each rank's equal, padded interleave shard."""
+    if isinstance(hidden_states, PreReducedShard):
+        return hidden_states.value
     cp_size = get_parallel().attn_cp_size
     cp_rank = get_parallel().attn_cp_rank
     input_hidden_states = hidden_states
@@ -190,6 +200,17 @@ def cp_gather_in_token_order(
     """This rank's CP shard to the whole sequence in token order, without the
     shards' padding."""
     return cp_gather_full_sequence_states(hidden_states, forward_batch)
+
+
+def cp_gather_interleave_in_token_order(
+    hidden_states: torch.Tensor, forward_batch: ForwardBatch
+) -> torch.Tensor:
+    """Gather interleave CP shards directly into sequence order."""
+    from sglang.srt.layers.cp.interleave import (
+        attn_cp_interleave_gather_to_sequence_order,
+    )
+
+    return attn_cp_interleave_gather_to_sequence_order(hidden_states, forward_batch)
 
 
 def cp_take_back_in_token_order(

@@ -427,9 +427,19 @@ class KimiK3MLP(nn.Module):
         else:
             raise ValueError(f"Unsupported activation: {hidden_act}")
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+    ) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
         hidden_states = self.act_fn(gate_up)
+        if forward_batch is not None:
+            fused_rs = _try_sail_cp_fused_row_linear_rs(
+                self.down_proj, hidden_states, forward_batch
+            )
+            if fused_rs is not None:
+                return fused_rs
         hidden_states, _ = self.down_proj(hidden_states)
         return hidden_states
 
@@ -2981,10 +2991,20 @@ class KimiK3DeltaAttention(nn.Module):
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
     ) -> torch.Tensor:
-        # Under interleave prefill CP the boundary hands the CP shards
-        # gathered rank-major; the recurrence needs sequence order.
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        # Under interleave prefill CP the boundary gathers directly into
+        # sequence order when input_in_token_order is declared; standalone
+        # callers still pass rank-major shards.
+        if getattr(
+            self, "_cp_input_in_sequence_order", False
+        ) and is_interleave_extend(forward_batch):
+            gathered_rows = get_parallel().attn_cp_size * max(
+                forward_batch.attn_cp_metadata.per_rank_actual_token
+            )
+        else:
+            gathered_rows = hidden_states.shape[0]
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
@@ -3056,7 +3076,116 @@ class KimiK3DeltaAttention(nn.Module):
             out = _k3_symm_o_proj_out(self.o_proj, core_attn_out)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
+        fused_rs = _try_sail_cp_fused_row_linear_rs(
+            self.o_proj, core_attn_out, forward_batch
+        )
+        if fused_rs is not None:
+            return fused_rs
         return self.o_proj(core_attn_out)[0]
+
+
+_SAIL_KDA_GEMM_RS_WORKSPACES: dict[tuple[int, int, int], object] = {}
+
+
+def _try_sail_cp_fused_row_linear_rs(
+    row_proj: RowParallelLinear,
+    inp: torch.Tensor,
+    forward_batch: ForwardBatch,
+):
+    """Fuse BF16 RowParallelLinear + intra-node CP interleave ReduceScatter on SM89 PPU."""
+    if not (
+        is_sail()
+        and envs.SGLANG_SAIL_K3_FUSED_O_PROJ_RS.get()
+        and is_interleave_extend(forward_batch)
+        and not row_proj.reduce_results
+        and row_proj.bias is None
+        and inp.dim() == 2
+        and inp.dtype == torch.bfloat16
+        and inp.is_contiguous()
+    ):
+        return None
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.layers.layer_boundary.output import PreReducedShard
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    if (
+        is_batch_invariant_mode_enabled()
+        or type(row_proj.quant_method) is not UnquantizedLinearMethod
+        or row_proj.weight.dtype != torch.bfloat16
+        or not row_proj.weight.is_contiguous()
+    ):
+        return None
+    capture_mode = getattr(forward_batch, "capture_hidden_mode", None)
+    if capture_mode is not None and capture_mode.need_capture():
+        return None
+
+    parallel = get_parallel()
+    cp_size = parallel.attn_cp_size
+    if (
+        cp_size not in (2, 4, 8)
+        or parallel.tp_size != cp_size
+        or parallel.attn_cp_group.ranks != parallel.tp_group.ranks
+    ):
+        return None
+
+    m, k = inp.shape
+    n, wk = row_proj.weight.shape
+    if m < 64 * cp_size or m % cp_size != 0 or k != wk or n % 16 != 0:
+        return None
+
+    dev_idx = inp.device.index
+    if torch.cuda.current_device() != dev_idx:
+        return None
+
+    ws_key = (dev_idx, id(parallel.attn_cp_group.device_group), n)
+    ws = _SAIL_KDA_GEMM_RS_WORKSPACES.get(ws_key)
+    if ws is False:
+        return None
+    if ws is None:
+        if torch.cuda.is_current_stream_capturing():
+            return None
+        try:
+            import deep_gemm
+            from sglang.srt.distributed.parallel_state import in_the_same_node_as
+            from sglang.srt.runtime_context import get_schedule
+
+            if (
+                not hasattr(deep_gemm, "bf16_gemm_nt_reduce_scatter")
+                or not hasattr(deep_gemm, "get_workspace_for_gemm_reduce_scatter")
+                or torch.cuda.get_device_capability(dev_idx) != (8, 9)
+                or not all(in_the_same_node_as(parallel.attn_cp_group.cpu_group))
+            ):
+                _SAIL_KDA_GEMM_RS_WORKSPACES[ws_key] = False
+                return None
+            chunk_budget = getattr(get_schedule(), "chunked_prefill_size", None) or 8192
+            if chunk_budget <= 0:
+                chunk_budget = 65536
+            cap_rows = max(m, chunk_budget + cp_size * 128)
+            cap_rows = ((cap_rows + cp_size - 1) // cp_size) * cp_size
+            ws = deep_gemm.get_workspace_for_gemm_reduce_scatter(
+                parallel.attn_cp_group.device_group, cap_rows, n
+            )
+            _SAIL_KDA_GEMM_RS_WORKSPACES[ws_key] = ws
+        except Exception as exc:
+            logger.warning(
+                "Disabling SAIL K3 fused RowParallelLinear + ReduceScatter fallback: %s",
+                exc,
+            )
+            _SAIL_KDA_GEMM_RS_WORKSPACES[ws_key] = False
+            return None
+
+    if m > ws.num_max_rows:
+        return None
+
+    import deep_gemm
+
+    local_out = torch.empty(
+        (m // cp_size, n), dtype=torch.bfloat16, device=inp.device
+    )
+    deep_gemm.bf16_gemm_nt_reduce_scatter(
+        inp, row_proj.weight, local_out, workspace=ws
+    )
+    return PreReducedShard(local_out)
 
 
 class KimiK3MLAAttention(DeepseekV2AttentionMLA):
@@ -3448,10 +3577,13 @@ def _stage_facts(
     return (
         declare_attn(
             **attn_ops,
-            # Interleave KDA restores sequence order inside the attention;
-            # zigzag delegates that transport to the stage boundary.
+            # Interleave KDA gathers directly into sequence order at the stage
+            # entry and restores rank-major order inside o_norm; zigzag
+            # delegates both entry and exit transport to the stage boundary.
             in_token_order=config.is_kda_layer(layer_idx)
             and get_parallel().cp_strategy == "zigzag",
+            input_in_token_order=config.is_kda_layer(layer_idx)
+            and get_parallel().cp_strategy == "interleave",
         ),
         declare_ffn(
             **ffn_ops,
@@ -3589,6 +3721,8 @@ class KimiK3DecoderLayer(nn.Module):
             else None
         )
         self._declare_stages(config, layer_idx, attn_bank)
+        if config.is_kda_layer(layer_idx) and get_parallel().cp_strategy == "interleave":
+            self.self_attn._cp_input_in_sequence_order = True
 
     def _declare_stages(self, config, layer_idx, attn_bank):
         """Declare this layer's attention and FFN stages as _stage_facts gives
@@ -3724,6 +3858,8 @@ class KimiK3DecoderLayer(nn.Module):
             )
         elif self.ffn_boundary.outputs_on_cp_shards(forward_batch):
             hidden_states = self.mlp(hidden_states, cp_shard_rows=True)
+        elif isinstance(self.mlp, KimiK3MLP):
+            hidden_states = self.mlp(hidden_states, forward_batch=forward_batch)
         else:
             hidden_states = self.mlp(hidden_states)
         return self.ffn_boundary.finish(hidden_states, forward_batch)
@@ -3731,6 +3867,8 @@ class KimiK3DecoderLayer(nn.Module):
 
 class KimiK3LinearModel(nn.Module):
     """K3 language-model backbone."""
+
+    ignores_input_ids_when_embeds_given = True
 
     def __init__(
         self,
@@ -4178,6 +4316,16 @@ class KimiK3LinearForCausalLM(nn.Module):
         receives its CP shard through the PP proxy."""
         input_embeds = kwargs.pop("input_embeds", None)
         if input_embeds is None and self.pp_group.is_first_rank:
+            spec_info = getattr(forward_batch, "spec_info", None)
+            embed_cp_fn = getattr(self.model.embed_tokens, "forward_cp_sharded", None)
+            if (
+                getattr(spec_info, "hidden_states", None) is None
+                and embed_cp_fn is not None
+            ):
+                pre_sharded = embed_cp_fn(forward_batch.input_ids, forward_batch)
+                if pre_sharded is not None:
+                    kwargs["_pre_sharded_input_embeds"] = pre_sharded
+                    return None, forward_batch.positions, kwargs
             input_embeds = self.model.embed_tokens(forward_batch.input_ids)
         return input_embeds, forward_batch.positions, kwargs
 
@@ -4986,6 +5134,8 @@ class KimiK3ForConditionalGeneration(nn.Module):
     def prepare_cp_inputs(self, forward_batch: ForwardBatch, **kwargs):
         """Finish multimodal embedding injection before the runner shards tokens."""
         input_embeds = kwargs.pop("input_embeds", None)
+        if input_embeds is None and not forward_batch.contains_mm_inputs():
+            return self.language_model.prepare_cp_inputs(forward_batch, **kwargs)
         if input_embeds is None or forward_batch.contains_mm_inputs():
             input_embeds = prepare_mm_inputs(
                 forward_batch.input_ids,

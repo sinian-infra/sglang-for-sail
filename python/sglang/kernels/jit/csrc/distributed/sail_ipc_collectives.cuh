@@ -223,12 +223,20 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
   const size_t slot_offset = kPayloadRegionOffsetBytes + size_t(epoch & 1u) * size_t(slot_stride_bytes);
 
   if (threadIdx.x < ActiveThreads) {
-    const int r = threadIdx.x / Group;
+    const int g = threadIdx.x / Group;
+    const int r = (rank + g) % World;
     const int lane = threadIdx.x % Group;
-    uint4* remote = reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
-                    size_t(rank) * size_t(shard_u4) + tile_start;
-    for (size_t j = lane; j < V; j += Group) {
-      remote[j] = input[tile_start + j];
+    if (r == rank) {
+      uint4* out_self = output + size_t(rank) * size_t(shard_u4) + tile_start;
+      for (size_t j = lane; j < V; j += Group) {
+        out_self[j] = input[tile_start + j];
+      }
+    } else {
+      uint4* remote = reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
+                      size_t(rank) * size_t(shard_u4) + tile_start;
+      for (size_t j = lane; j < V; j += Group) {
+        remote[j] = input[tile_start + j];
+      }
     }
   }
   __syncthreads();
@@ -237,13 +245,107 @@ __global__ __launch_bounds__(Threads) void sail_ipc_allgather_kernel(
   __syncthreads();
 
   if (threadIdx.x < ActiveThreads) {
-    const int r = threadIdx.x / Group;
+    const int g = threadIdx.x / Group;
+    const int r = (rank + g) % World;
+    if (r != rank) {
+      const int lane = threadIdx.x % Group;
+      const uint4* local_in =
+          reinterpret_cast<const uint4*>(own + slot_offset) + size_t(r) * size_t(shard_u4) + tile_start;
+      uint4* out_ptr = output + size_t(r) * size_t(shard_u4) + tile_start;
+      for (size_t j = lane; j < V; j += Group) {
+        out_ptr[j] = local_in[j];
+      }
+    }
+  }
+}
+
+// Fused intra-node AllGather + CP interleave-to-sequence row permutation:
+// gathers [shard_rows, row_u4] shards from all ranks and writes [out_rows, row_u4]
+// directly in logical token order out[tok * World + r] = in_r[tok].
+template <int World, int Tiles, int Threads, int Stride>
+__global__ __launch_bounds__(Threads) void sail_ipc_allgather_interleaved_kernel(
+    const uint4* input,
+    uint4* output,
+    const uint64_t* __restrict__ peers,
+    int rank,
+    int shard_rows,
+    int row_u4,
+    int out_rows,
+    int64_t slot_stride_bytes,
+    int64_t max_spin_cycles) {
+  static_assert(World >= 2 && World <= 16, "Supported world sizes are 2..16");
+  static_assert(
+      Tiles == 1 || Tiles == 4 || Tiles == 8 || Tiles == 16 || Tiles == 32 || Tiles == 64,
+      "Supported tile counts are 1, 4, 8, 16, 32, 64");
+  static_assert(Tiles * World * Stride <= kFlagRegionBytes, "Flag region exceeds kFlagRegionBytes prefix");
+  static_assert(Tiles * kEpochSlotStrideBytes <= kEpochRegionBytes, "Epoch region exceeds kEpochRegionBytes");
+  static_assert(Threads >= World, "Threads must be >= World");
+
+  __shared__ unsigned epoch;
+  const int tile = blockIdx.x;
+  char* own = reinterpret_cast<char*>(peers[rank]);
+
+  if (threadIdx.x == 0) {
+    epoch = ++*reinterpret_cast<unsigned*>(own + kEpochRegionOffsetBytes + tile * kEpochSlotStrideBytes);
+  }
+  __syncthreads();
+
+  const size_t row_start = (size_t(tile) * size_t(shard_rows)) / Tiles;
+  const size_t row_end = (size_t(tile + 1) * size_t(shard_rows)) / Tiles;
+  const size_t tile_rows = row_end - row_start;
+  const size_t row_u4_sz = size_t(row_u4);
+  const size_t shard_u4 = size_t(shard_rows) * row_u4_sz;
+  const size_t tile_start = row_start * row_u4_sz;
+  const size_t V = tile_rows * row_u4_sz;
+
+  constexpr int Group = Threads / World;
+  constexpr int ActiveThreads = Group * World;
+  const size_t slot_offset = kPayloadRegionOffsetBytes + size_t(epoch & 1u) * size_t(slot_stride_bytes);
+
+  if (threadIdx.x < ActiveThreads) {
+    const int g = threadIdx.x / Group;
+    const int r = (rank + g) % World;
     const int lane = threadIdx.x % Group;
-    const uint4* local_in =
-        reinterpret_cast<const uint4*>(own + slot_offset) + size_t(r) * size_t(shard_u4) + tile_start;
-    uint4* out_ptr = output + size_t(r) * size_t(shard_u4) + tile_start;
-    for (size_t j = lane; j < V; j += Group) {
-      out_ptr[j] = local_in[j];
+    if (r == rank) {
+      for (size_t tok = row_start; tok < row_end; ++tok) {
+        const size_t dst_row = tok * size_t(World) + size_t(rank);
+        if (dst_row < size_t(out_rows)) {
+          const uint4* src = input + tok * row_u4_sz;
+          uint4* dst = output + dst_row * row_u4_sz;
+          for (size_t c = lane; c < row_u4_sz; c += Group) {
+            dst[c] = src[c];
+          }
+        }
+      }
+    } else {
+      uint4* remote = reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
+                      size_t(rank) * shard_u4 + tile_start;
+      for (size_t j = lane; j < V; j += Group) {
+        remote[j] = input[tile_start + j];
+      }
+    }
+  }
+  __syncthreads();
+
+  sync_tile_peers<World, Tiles, Stride>(own, peers, rank, tile, epoch, max_spin_cycles);
+  __syncthreads();
+
+  if (threadIdx.x < ActiveThreads) {
+    const int g = threadIdx.x / Group;
+    const int r = (rank + g) % World;
+    if (r != rank) {
+      const int lane = threadIdx.x % Group;
+      const uint4* peer_base = reinterpret_cast<const uint4*>(own + slot_offset) + size_t(r) * shard_u4;
+      for (size_t tok = row_start; tok < row_end; ++tok) {
+        const size_t dst_row = tok * size_t(World) + size_t(r);
+        if (dst_row < size_t(out_rows)) {
+          const uint4* src = peer_base + tok * row_u4_sz;
+          uint4* dst = output + dst_row * row_u4_sz;
+          for (size_t c = lane; c < row_u4_sz; c += Group) {
+            dst[c] = src[c];
+          }
+        }
+      }
     }
   }
 }
@@ -287,7 +389,8 @@ __global__ __launch_bounds__(Threads) void sail_ipc_reduce_scatter_kernel(
   const size_t slot_offset = kPayloadRegionOffsetBytes + size_t(epoch & 1u) * size_t(slot_stride_bytes);
 
   if (threadIdx.x < ActiveThreads) {
-    const int r = threadIdx.x / Group;
+    const int g = threadIdx.x / Group;
+    const int r = (rank + g) % World;
     const int lane = threadIdx.x % Group;
     uint4* remote = reinterpret_cast<uint4*>(reinterpret_cast<char*>(peers[r]) + slot_offset) +
                     size_t(rank) * size_t(shard_u4) + tile_start;
@@ -454,6 +557,52 @@ struct SailIpcAllGather {
         static_cast<const uint64_t*>(peers.data_ptr()),
         int(rank),
         int(shard_u4),
+        slot_stride_bytes,
+        max_spin_cycles);
+  }
+};
+
+template <int World, int Tiles, int Threads>
+struct SailIpcAllGatherInterleaved {
+  static void
+  run(tvm::ffi::TensorView input,
+      tvm::ffi::TensorView output,
+      tvm::ffi::TensorView peers,
+      int64_t rank,
+      int64_t slot_stride_bytes,
+      int64_t sync_timeout_ms) {
+    using namespace host;
+    validate_common_args<World>(input, output, peers, rank, slot_stride_bytes);
+    CHECK_HOST(
+        input.dtype().bits % 8 == 0 && input.dtype().lanes == 1 && output.dtype().bits % 8 == 0 &&
+        output.dtype().lanes == 1)
+        << "SailIpcAllGatherInterleaved requires byte-addressable scalar dtypes";
+    CHECK_HOST(input.ndim() >= 2 && output.ndim() == input.ndim())
+        << "SailIpcAllGatherInterleaved requires >=2D matching-rank tensors";
+    const int64_t shard_rows = input.size(0);
+    const int64_t out_rows = output.size(0);
+    const int64_t shard_bytes = input.numel() * (input.dtype().bits / 8);
+    const int64_t out_bytes = output.numel() * (output.dtype().bits / 8);
+    CHECK_HOST(shard_rows > 0 && out_rows > 0 && out_rows <= World * shard_rows)
+        << "Invalid row counts for SailIpcAllGatherInterleaved: shard_rows=" << shard_rows << ", out_rows=" << out_rows;
+    const int64_t row_bytes = shard_bytes / shard_rows;
+    CHECK_HOST(row_bytes > 0 && row_bytes % 16 == 0 && out_bytes == out_rows * row_bytes)
+        << "SailIpcAllGatherInterleaved row size must be a positive multiple of 16 bytes";
+    CHECK_HOST(World * shard_bytes <= slot_stride_bytes)
+        << "SailIpcAllGatherInterleaved payload (" << (World * shard_bytes) << " B) exceeds workspace slot ("
+        << slot_stride_bytes << " B)";
+    const int64_t row_u4 = row_bytes / 16;
+    const int64_t max_spin_cycles = resolve_timeout_cycles(input.device().device_id, sync_timeout_ms);
+
+    LaunchKernel(dim3(Tiles), Threads, input.device())(
+        sail_ipc_allgather_interleaved_kernel<World, Tiles, Threads, 128>,
+        static_cast<const uint4*>(input.data_ptr()),
+        static_cast<uint4*>(output.data_ptr()),
+        static_cast<const uint64_t*>(peers.data_ptr()),
+        int(rank),
+        int(shard_rows),
+        int(row_u4),
+        int(out_rows),
         slot_stride_bytes,
         max_spin_cycles);
   }

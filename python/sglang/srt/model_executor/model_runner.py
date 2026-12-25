@@ -97,7 +97,10 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.dp_attention import get_dp_tp_group, require_gathered_buffer
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
-from sglang.srt.layers.moe.mega_moe import allocate_mega_moe_buffers
+from sglang.srt.layers.moe.mega_moe import (
+    allocate_mega_moe_buffers,
+    set_mega_moe_resolved_max_running_requests,
+)
 from sglang.srt.layers.offloader import (
     create_offloader,
     get_offloader,
@@ -1112,6 +1115,9 @@ class ModelRunner:
             expert_slots.size(result.max_total_num_tokens)
         self.max_total_num_tokens = result.max_total_num_tokens
         self.max_running_requests = result.max_running_requests
+        set_mega_moe_resolved_max_running_requests(
+            self.max_running_requests, is_draft=self.is_draft_worker
+        )
         self.req_to_token_pool = result.req_to_token_pool
         self.token_to_kv_pool = result.token_to_kv_pool
         self.token_to_kv_pool_allocator = result.token_to_kv_pool_allocator

@@ -43,6 +43,7 @@ from sglang.srt.layers.layer_boundary.ops import (
     attn_tp_gather_input,
     attn_tp_slice_output,
     cp_gather_in_token_order,
+    cp_gather_interleave_in_token_order,
     cp_take_back_in_token_order,
     dp_cp_take_back_output,
     keep_output,
@@ -577,7 +578,14 @@ def _select_entry_step(
         ).step
         if need.in_token_order:
             # The stage scans the whole sequence: gather it in token order.
-            return EntryStep(on_chunk, input_move=cp_gather_in_token_order)
+            gather_move = (
+                cp_gather_interleave_in_token_order
+                if cp_moves.reduce_scatter is not None
+                else cp_gather_in_token_order
+            )
+            return EntryStep(
+                on_chunk, input_move=gather_move, input_retainable=True
+            )
         return EntryStep(partial(cp_moves.gather, gather=on_chunk))
     if gathered == {TokenAxis.ATTN_TP}:
         # A complete input on each rank's slice, gathered over attention TP

@@ -73,6 +73,53 @@ def attn_cp_interleave_gather(hidden_states: torch.Tensor):
     return gathered
 
 
+def attn_cp_interleave_gather_to_sequence_order(
+    hidden_states: torch.Tensor, forward_batch
+) -> torch.Tensor:
+    """Gather equal padded interleave shards and restore sequence order in one step."""
+    if not is_interleave_extend(forward_batch):
+        return cp_interleave_to_sequence_order(
+            attn_cp_interleave_gather(hidden_states), forward_batch
+        )
+    metadata = forward_batch.attn_cp_metadata
+    if metadata.gather_index is None and hidden_states.ndim >= 2:
+        from sglang.srt.utils import is_sail
+
+        if is_sail():
+            from sglang.srt.hardware_backend.sail.sail_ipc_collectives import (
+                get_sail_ipc_collective_manager,
+            )
+
+            parallel = get_parallel()
+            mgr = get_sail_ipc_collective_manager()
+            num_tokens = (
+                metadata.graph_num_tokens
+                if metadata.graph_num_tokens is not None
+                else int(metadata.total_seq_lens)
+            )
+            max_rows = hidden_states.shape[0] * parallel.attn_cp_size
+            row_bytes = (
+                hidden_states.nbytes // hidden_states.shape[0]
+                if hidden_states.shape[0] > 0
+                else 0
+            )
+            if (
+                0 < num_tokens <= max_rows
+                and hidden_states.nbytes <= mgr.max_shard_bytes
+                and row_bytes > 0
+                and row_bytes % 16 == 0
+            ):
+                in_contig = hidden_states.contiguous()
+                out = in_contig.new_empty((num_tokens, *in_contig.shape[1:]))
+                if mgr.try_all_gather_interleaved(
+                    parallel.attn_cp_group, out, in_contig
+                ):
+                    return out
+    return cp_interleave_to_sequence_order(
+        attn_cp_interleave_gather(hidden_states), forward_batch
+    )
+
+
 @dataclass
 class InterleaveContextParallelMetadata(BaseContextParallelMetadata):
     per_rank_actual_token: Optional[List[int]] = None
@@ -174,12 +221,18 @@ class InterleaveCPStrategy(ContextParallelStrategy):
 
         Attention-TP localization does not split the count over CP ranks.
         Interleave's valid rows form a prefix of each padded local shard.
+        When this rank has no physical CP padding in eager mode, return None
+        to avoid a mid-forward pageable H2D sync and topk-mask kernel launch.
         """
         metadata = forward_batch.attn_cp_metadata
         if metadata.moe_local_token_count is None:
             lengths = metadata.per_rank_logical_token or metadata.per_rank_actual_token
+            local_len = int(lengths[self.cp_rank])
+            physical_len = int(max(metadata.per_rank_actual_token))
+            if not is_in_breakable_cuda_graph() and local_len == physical_len:
+                return None
             metadata.moe_local_token_count = torch.tensor(
-                lengths[self.cp_rank],
+                local_len,
                 dtype=torch.int32,
                 device=forward_batch.input_ids.device,
             )
@@ -284,6 +337,18 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         bs_idx_cpu = [i for i, q_len in enumerate(q_lens_cpu) if q_len > 0]
         q_lens_cpu = [q_len for q_len in q_lens_cpu if q_len > 0]
 
+        if (
+            not is_in_breakable_cuda_graph()
+            and len(extend_seqs_cpu) == 1
+            and len(bs_idx_cpu) == 1
+        ):
+            q_lens = torch.div(
+                extend_seqs + (cp_size - 1 - cp_rank),
+                cp_size,
+                rounding_mode="floor",
+            )
+            return q_lens_cpu, q_lens, bs_idx_cpu, None
+
         q_lens, bs_idx = dsa_cp_interleave_q_seqs(
             extend_seqs, len(bs_idx_cpu), cp_size, cp_rank
         )
@@ -293,6 +358,92 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         self, x: Any, forward_batch, stream: Optional[Any] = None
     ) -> Any:
         return self._gather_interleaved_tensor(x, forward_batch)
+
+    def try_gather_last_tokens(
+        self, hidden_states: torch.Tensor, forward_batch
+    ) -> Optional[torch.Tensor]:
+        """Gather only each request's last-token hidden state across CP shards.
+
+        When LogitsProcessor only needs the B last-token rows (prefill without
+        input logprobs or hidden-state capture), exchanging [B, H] via AllReduce
+        replaces the full [N_total, H] AllGather + interleave_rows permutation.
+        """
+        metadata = getattr(forward_batch, "attn_cp_metadata", None)
+        if (
+            metadata is None
+            or metadata.gather_index is not None
+            or is_in_breakable_cuda_graph()
+            or not isinstance(hidden_states, torch.Tensor)
+            or hidden_states.ndim != 2
+            or hidden_states.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        ):
+            return None
+        extend_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+        if not extend_lens:
+            return None
+        total_tokens = int(metadata.total_seq_lens)
+        batch_size = len(extend_lens)
+        if total_tokens <= 0 or total_tokens <= self.cp_size * batch_size:
+            return None
+        running = 0
+        last_global_indices: List[int] = []
+        for seg_len in extend_lens:
+            seg = int(seg_len)
+            if seg <= 0:
+                return None
+            running += seg
+            last_global_indices.append(running - 1)
+        if running != total_tokens:
+            return None
+
+        if not metadata.per_rank_actual_token:
+            return None
+        actual_rank_len = int(metadata.per_rank_actual_token[self.cp_rank])
+        logical_rank_lens = (
+            metadata.per_rank_logical_token or metadata.per_rank_actual_token
+        )
+        local_logical_len = int(logical_rank_lens[self.cp_rank])
+        if (
+            hidden_states.shape[0] != actual_rank_len
+            or actual_rank_len < local_logical_len
+        ):
+            return None
+
+        cp_size = self.cp_size
+        cp_rank = self.cp_rank
+        if batch_size == 1:
+            g0 = last_global_indices[0]
+            if g0 % cp_size == cp_rank:
+                local_row = g0 // cp_size
+                if local_row >= local_logical_len:
+                    return None
+                pruned = hidden_states[local_row : local_row + 1].contiguous()
+            else:
+                pruned = hidden_states.new_zeros((1, hidden_states.shape[1]))
+        else:
+            owned_slots: List[int] = []
+            owned_rows: List[int] = []
+            for slot_idx, g_idx in enumerate(last_global_indices):
+                if g_idx % cp_size == cp_rank:
+                    local_row = g_idx // cp_size
+                    if local_row >= local_logical_len:
+                        return None
+                    owned_slots.append(slot_idx)
+                    owned_rows.append(local_row)
+            pruned = hidden_states.new_zeros((batch_size, hidden_states.shape[1]))
+            if len(owned_slots) == 1:
+                s0, r0 = owned_slots[0], owned_rows[0]
+                pruned[s0 : s0 + 1] = hidden_states[r0 : r0 + 1]
+            elif len(owned_slots) > 1:
+                slot_t = torch.tensor(
+                    owned_slots, dtype=torch.long, device=hidden_states.device
+                )
+                row_t = torch.tensor(
+                    owned_rows, dtype=torch.long, device=hidden_states.device
+                )
+                pruned.index_copy_(0, slot_t, hidden_states.index_select(0, row_t))
+
+        return get_parallel().attn_cp_group.all_reduce(pruned)
 
     def gather_kv_cache(
         self, x: Any, forward_batch, stream: Optional[Any] = None
@@ -333,6 +484,38 @@ class InterleaveCPStrategy(ContextParallelStrategy):
         else:
             padded_x = x.new_zeros((physical_rank_len, *x.shape[1:]))
             padded_x[:local_logical_len] = x[:local_logical_len]
+
+        actual = metadata.per_rank_actual_token
+        if (
+            metadata.gather_index is None
+            and padded_x.ndim >= 2
+            and total_tokens == self.cp_size * physical_rank_len
+            and all(int(n) == physical_rank_len for n in actual)
+        ):
+            from sglang.srt.utils import is_sail
+
+            if is_sail():
+                from sglang.srt.hardware_backend.sail.sail_ipc_collectives import (
+                    get_sail_ipc_collective_manager,
+                )
+
+                mgr = get_sail_ipc_collective_manager()
+                row_bytes = (
+                    padded_x.nbytes // padded_x.shape[0]
+                    if padded_x.shape[0] > 0
+                    else 0
+                )
+                if (
+                    padded_x.nbytes <= mgr.max_shard_bytes
+                    and row_bytes > 0
+                    and row_bytes % 16 == 0
+                ):
+                    in_contig = padded_x.contiguous()
+                    out = x.new_empty((total_tokens, *x.shape[1:]))
+                    if mgr.try_all_gather_interleaved(
+                        get_parallel().attn_cp_group, out, in_contig
+                    ):
+                        return out
 
         with use_symmetric_memory(
             get_parallel().attn_cp_group, disabled=not is_allocation_symmetric()

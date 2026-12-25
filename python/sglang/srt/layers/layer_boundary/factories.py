@@ -270,7 +270,16 @@ def _resolve_ffn(
             and not update.applied_at_exit
             and update.outlives_layer
             and output_transform is None,
-            may_reduce_scatter=use_reduce_scatter and may_scatter,
+            may_reduce_scatter=(
+                use_reduce_scatter
+                or (
+                    variant is BatchVariant.CONTEXT_PARALLEL
+                    and cp_shards
+                    and _cp_moves().reduce_scatter is not None
+                    and can_move_output
+                )
+            )
+            and may_scatter,
             may_reduce_scatterv=use_reduce_scatterv and may_leave,
             update=update,
             transform=output_transform,
@@ -362,6 +371,7 @@ class StageDeclaration:
     tp_group: SumGroup = SumGroup.ATTN_TP
     ordinary_tp_group: Optional[SumGroup] = None
     in_token_order: bool = False
+    input_in_token_order: bool = False
     dense_tp_size: Optional[int] = None
     exit_rows: Optional[ExitRows] = None
     writes_at_handoff: bool = False
@@ -478,6 +488,7 @@ def declare_attn(
     ordinary_tp_group=None,
     attn_tp_gather=None,
     in_token_order=False,
+    input_in_token_order=False,
     sum_impl=None,
     row_transport=None,
 ):
@@ -509,7 +520,7 @@ def declare_attn(
         A StageDeclaration with no norm, tensors or execution plan.
     """
     if (
-        output_transform is not None or in_token_order
+        output_transform is not None or in_token_order or input_in_token_order
     ) and reduction is not ProducerReduction.ALWAYS_PARTIAL:
         raise ValueError(
             "an attention output transform or token-order input requires ALWAYS_PARTIAL"
@@ -525,6 +536,7 @@ def declare_attn(
         ordinary_tp_group=ordinary_tp_group,
         attn_tp_gather=attn_tp_gather,
         in_token_order=in_token_order,
+        input_in_token_order=input_in_token_order,
         sum_impl=sum_impl,
         row_transport=row_transport,
     )
@@ -680,6 +692,7 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
             or stage.output_transform is not None
             or stage.output_complete
             or stage.in_token_order
+            or stage.input_in_token_order
         ):
             raise NotImplementedError(
                 "operand transport cannot bypass another output contract"
@@ -775,7 +788,10 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
         raise ValueError("attention heads must be partitioned over ATTN_TP or TP")
     # On a CP extend a token-order stage takes the whole sequence.
     in_token_order = stage.in_token_order and variant is BatchVariant.CONTEXT_PARALLEL
-    if in_token_order:
+    input_in_token_order = in_token_order or (
+        stage.input_in_token_order and variant is BatchVariant.CONTEXT_PARALLEL
+    )
+    if input_in_token_order:
         if get_parallel().attn_dp_size > 1:
             raise NotImplementedError("a token-order attention under attention DP")
         compute_rows = full
@@ -784,7 +800,7 @@ def _resolve_stage(stage, variant, arrival, following=None, *, final_read=None):
             compute_rows,
             gathered_by_compute=gathers,
             read=stage.read,
-            in_token_order=in_token_order,
+            in_token_order=input_in_token_order,
         ),
         OutputContract(
             local if sp else compute_rows,

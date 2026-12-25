@@ -19,7 +19,11 @@ import msgspec
 import torch
 
 from sglang.srt.layers.layer_boundary.layout import SumGroup, _sum_group
-from sglang.srt.layers.layer_boundary.output import DeferredFinalize, UnreducedOutput
+from sglang.srt.layers.layer_boundary.output import (
+    DeferredFinalize,
+    PreReducedShard,
+    UnreducedOutput,
+)
 from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 
 
@@ -152,7 +156,7 @@ class ResidualStream:
         if self.pending is not None:
             raise RuntimeError("cannot replace an unconsumed producer contribution")
         if declared_sum is not None:
-            if not isinstance(output, torch.Tensor):
+            if not isinstance(output, (torch.Tensor, PreReducedShard)):
                 raise RuntimeError("a declared sum cannot carry another completion")
             owed = (
                 declared_sum

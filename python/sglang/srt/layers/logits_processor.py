@@ -412,6 +412,10 @@ class LogitsMetadata:
     # TARGET_VERIFY: keep this batch's logits as vocabulary shards.
     verify_vocab_shards: bool = False
 
+    # EXTEND without input logprobs: hidden_states already holds the [B, H]
+    # per-request last-token states gathered directly across CP shards.
+    pruned_to_last_tokens: bool = False
+
     @classmethod
     def from_forward_batch(cls, forward_batch: ForwardBatch):
         # MLP-sync may turn an idle rank into a dummy EXTEND for DP prefill
@@ -972,16 +976,26 @@ class LogitsProcessor(nn.Module):
             and not logits_metadata.extend_return_logprob
         ):
             # Prefill without input logprobs.
-            last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
-            pruned_states = hidden_states[last_index]
-            if hidden_states_before_norm is not None:
-                pruned_states_before_norm = hidden_states_before_norm[last_index]
-            if aux_hidden_states is not None:
-                aux_pruned_states = (
-                    aux_hidden_states[last_index]
-                    if isinstance(aux_hidden_states, torch.Tensor)
-                    else [hidden[last_index] for hidden in aux_hidden_states]
-                )
+            if logits_metadata.pruned_to_last_tokens:
+                pruned_states = hidden_states
+                pruned_states_before_norm = hidden_states_before_norm
+                if aux_hidden_states is not None:
+                    aux_pruned_states = (
+                        aux_hidden_states
+                        if isinstance(aux_hidden_states, torch.Tensor)
+                        else [hidden for hidden in aux_hidden_states]
+                    )
+            else:
+                last_index = torch.cumsum(logits_metadata.extend_seq_lens, dim=0) - 1
+                pruned_states = hidden_states[last_index]
+                if hidden_states_before_norm is not None:
+                    pruned_states_before_norm = hidden_states_before_norm[last_index]
+                if aux_hidden_states is not None:
+                    aux_pruned_states = (
+                        aux_hidden_states[last_index]
+                        if isinstance(aux_hidden_states, torch.Tensor)
+                        else [hidden[last_index] for hidden in aux_hidden_states]
+                    )
             sample_indices = None
             input_logprob_indices = None
         else:

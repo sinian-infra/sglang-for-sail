@@ -9,7 +9,7 @@ from sglang.kernels.jit.utils import cache_once, load_jit
 
 MIN_WORLD_SIZE = 2
 MAX_WORLD_SIZE = 16
-MAX_SHARD_BYTES = 256 * 1024  # 256 KiB per-rank shard cap for AllGather / ReduceScatter
+MAX_SHARD_BYTES = 256 * 1024  # 256 KiB default per-rank shard cap for AllGather / ReduceScatter
 MAX_ALLREDUCE_BYTES = 128 * 1024  # 128 KiB crossover measured on ZW-M890P vs PCCL
 DEFAULT_TILES = 32
 # Must match kFlagRegionBytes / kEpochRegionBytes / kEpochSlotStrideBytes /
@@ -33,6 +33,8 @@ def is_supported_world_size(world_size: int) -> bool:
 
 def select_threads(shard_bytes: int) -> int:
     """Select block thread count for a fixed-tile workspace from shard byte size."""
+    if shard_bytes >= 1024 * 1024:
+        return 512
     return 256 if shard_bytes >= 32768 else 128
 
 
@@ -62,6 +64,37 @@ def load_sail_ipc_allgather(
             (
                 "run",
                 f"sglang::sail_ipc::SailIpcAllGather<{world_size}, {tiles}, {threads}>::run",
+            )
+        ],
+    )
+
+
+@cache_once
+def load_sail_ipc_allgather_interleaved(
+    world_size: int, tiles: int = DEFAULT_TILES, threads: int = 128
+):
+    if not is_supported_world_size(world_size):
+        raise ValueError(
+            f"Unsupported world_size={world_size} (expected {MIN_WORLD_SIZE}..{MAX_WORLD_SIZE})"
+        )
+    if (
+        tiles not in (16, 32, 64)
+        or tiles * world_size * FLAG_SLOT_STRIDE_BYTES > FLAG_REGION_BYTES
+        or tiles * FLAG_SLOT_STRIDE_BYTES > EPOCH_REGION_BYTES
+    ):
+        raise ValueError(f"Unsupported tiles={tiles} for world_size={world_size}")
+    if threads not in (128, 256, 512):
+        raise ValueError(f"Unsupported threads={threads}")
+    return load_jit(
+        "sail_ipc_allgather_interleaved",
+        str(world_size),
+        str(tiles),
+        str(threads),
+        cuda_files=["distributed/sail_ipc_collectives.cuh"],
+        cuda_wrappers=[
+            (
+                "run",
+                f"sglang::sail_ipc::SailIpcAllGatherInterleaved<{world_size}, {tiles}, {threads}>::run",
             )
         ],
     )
