@@ -1859,6 +1859,10 @@ class Envs:
     # Overlap MLA output-gate projection (g_proj) on gate_alt_stream during
     # eager prefill across KV gather + DSA indexer/top-k.
     SGLANG_SAIL_MLA_EAGER_GATE_OVERLAP = EnvBool(True)
+    # Use in-tree SGLang native HGGC JIT kernels for SM89 WIPC 96-head sparse
+    # prefill, W4A8 MegaMoE, and SM-budgeted BF16 buffered GEMMs when the
+    # installed flash_mla / deep_gemm wheels predate those capabilities.
+    SGLANG_SAIL_USE_BUNDLED_JIT = EnvBool(True)
 
     # ===================================================================
     # RoPE cache

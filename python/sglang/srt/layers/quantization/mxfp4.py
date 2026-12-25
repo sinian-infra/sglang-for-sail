@@ -553,11 +553,16 @@ def _sail_deepgemm_has_sm89_w4a8_megamoe() -> bool:
         hdr = os.path.join(
             dg_dir, "include", "deep_gemm", "layout", "ppu0015_routed_moe.cuh"
         )
-        if not os.path.isfile(hdr):
-            return False
-        with open(hdr, "r", encoding="utf-8", errors="ignore") as fp:
-            text = fp.read()
-        return "l2_work_counter" in text and "groups >= 64" in text
+        if os.path.isfile(hdr):
+            with open(hdr, "r", encoding="utf-8", errors="ignore") as fp:
+                text = fp.read()
+            if "l2_work_counter" in text and "groups >= 64" in text:
+                return True
+        from sglang.kernels.ops.sail_bundled_deepgemm import (
+            is_sail_bundled_w4a8_megamoe_enabled,
+        )
+
+        return is_sail_bundled_w4a8_megamoe_enabled()
     except Exception:
         return False
 

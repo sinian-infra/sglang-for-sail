@@ -1042,7 +1042,14 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             _ppu_mega_moe_mma_type,
         )
 
-        if not is_sail():
+        bundled_w4a8 = False
+        if is_sail():
+            from sglang.kernels.ops.sail_bundled_deepgemm import (
+                is_bundled_w4a8_symm_buffer,
+                sail_w4a8_mega_moe,
+                sail_w4a8_mega_moe_pre_dispatch,
+            )
+        else:
             from sglang.kernels.ops.moe.dsv4 import mega_moe_pre_dispatch
 
         # Under SP-MoE these rows are this rank's shard of the batch; an unpadded
@@ -1050,6 +1057,8 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
         num_tokens = routed_input.shape[0]
         mma_type = _mega_moe_mma_type(self.experts)
         buf = self._mega_moe_buffer()
+        if is_sail():
+            bundled_w4a8 = is_bundled_w4a8_symm_buffer(buf)
         num_max_tokens_per_rank = buf.x.shape[0]
         assert num_tokens <= num_max_tokens_per_rank, (
             f"mega MoE: num_tokens={num_tokens} exceeds "
@@ -1101,7 +1110,12 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
                 buf.topk_idx,
                 buf.topk_weights,
             )
-            if is_sail():
+            if is_sail() and bundled_w4a8:
+                sail_w4a8_mega_moe_pre_dispatch(
+                    *dispatch_args,
+                    num_tokens=num_tokens,
+                )
+            elif is_sail():
                 deep_gemm.mega_moe_pre_dispatch(
                     *dispatch_args,
                     num_tokens=num_tokens,
@@ -1129,7 +1143,9 @@ class KimiK3MoE(KimiK3MoEHipMixin, nn.Module):
             device=routed_input.device,
         )
         with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-            if is_sail():
+            if is_sail() and bundled_w4a8:
+                mega_moe_kernel = sail_w4a8_mega_moe
+            elif is_sail():
                 mega_moe_kernel = {
                     "mxf4xmxf4": deep_gemm.fp4_fp4_mega_moe,
                     "fp8xmxfp4": deep_gemm.fp8_fp4_mega_moe,

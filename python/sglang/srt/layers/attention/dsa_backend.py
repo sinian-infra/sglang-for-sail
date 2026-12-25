@@ -900,6 +900,36 @@ class DeepseekSparseAttnBackend(
         return flash_mla_sparse_fwd_small_heads(*args)
 
     def _call_flash_mla_sparse_fwd(self, **kwargs):
+        if getattr(self, "_sail_bundled_wipc_sparse_prefill", False):
+            from sglang.kernels.ops.attention.sail_wipc_sparse_prefill import (
+                try_sail_wipc_sparse_prefill_fwd,
+            )
+
+            res = try_sail_wipc_sparse_prefill_fwd(**kwargs)
+            if res is not None:
+                return res
+            q_pe = kwargs.pop("q_pe", None)
+            if q_pe is not None:
+                kwargs["q"] = torch.cat([kwargs["q"], q_pe], dim=-1)
+            q_cur = kwargs["q"]
+            h_cur = q_cur.shape[1]
+            if h_cur > 64 and h_cur % 64 != 0:
+                pad_h = ((h_cur + 63) // 64) * 64
+                q_pad = q_cur.new_zeros((q_cur.shape[0], pad_h, q_cur.shape[2]))
+                q_pad[:, :h_cur, :] = q_cur
+                kwargs["q"] = q_pad
+                sink = kwargs.get("attn_sink")
+                if sink is not None:
+                    sink_pad = sink.new_zeros((pad_h,))
+                    sink_pad[:h_cur].copy_(sink)
+                    kwargs["attn_sink"] = sink_pad
+                from sglang.kernels.ops.attention.flash_mla_interface import (
+                    flash_mla_sparse_fwd,
+                )
+
+                o, max_l, lse = flash_mla_sparse_fwd(**kwargs)
+                return o[:, :h_cur, :], max_l[:, :h_cur], lse[:, :h_cur]
+
         from sglang.kernels.ops.attention.flash_mla_interface import (
             flash_mla_sparse_fwd,
         )
@@ -1104,12 +1134,13 @@ class DeepseekSparseAttnBackend(
         )
         self._sail_native_h96_bf16_sparse_prefill = False
         self._sail_split_q_pe_sparse_prefill = False
+        self._sail_bundled_wipc_sparse_prefill = False
         if _is_sail and torch.cuda.is_available():
+            cc = torch.cuda.get_device_capability()
+            sm89_or_newer = cc[0] > 8 or (cc[0] == 8 and cc[1] >= 9)
             try:
                 import flash_mla_cuda
 
-                cc = torch.cuda.get_device_capability()
-                sm89_or_newer = cc[0] > 8 or (cc[0] == 8 and cc[1] >= 9)
                 self._sail_native_h96_bf16_sparse_prefill = bool(
                     getattr(
                         flash_mla_cuda,
@@ -1129,6 +1160,22 @@ class DeepseekSparseAttnBackend(
             except Exception:
                 self._sail_native_h96_bf16_sparse_prefill = False
                 self._sail_split_q_pe_sparse_prefill = False
+            if (
+                sm89_or_newer
+                and (
+                    not self._sail_native_h96_bf16_sparse_prefill
+                    or not self._sail_split_q_pe_sparse_prefill
+                )
+                and envs.SGLANG_SAIL_USE_BUNDLED_JIT.get()
+            ):
+                from sglang.kernels.ops.attention.sail_wipc_sparse_prefill import (
+                    warmup_sail_wipc_sparse_prefill,
+                )
+
+                if warmup_sail_wipc_sparse_prefill():
+                    self._sail_bundled_wipc_sparse_prefill = True
+                    self._sail_native_h96_bf16_sparse_prefill = True
+                    self._sail_split_q_pe_sparse_prefill = True
         self._flashmla_kv_pad_q_in_place = (
             _is_cuda
             and kimi_k31

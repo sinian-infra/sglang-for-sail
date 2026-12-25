@@ -425,6 +425,14 @@ def gemm_nt_bf16bf16bf16(
     if m == 0:
         return
 
+    if configs is None and _is_sail:
+        from sglang.kernels.ops.sail_bundled_deepgemm import (
+            try_sail_bf16_gemm_buffered,
+        )
+
+        if try_sail_bf16_gemm_buffered(lhs, rhs, out):
+            return
+
     kernel_type = compile_utils.DeepGemmKernelType.GEMM_NT_BF16BF16BF16
     warmup_kwargs = {} if warmup_m_list is None else {"m_list": warmup_m_list}
     with compile_utils.deep_gemm_execution_hook(

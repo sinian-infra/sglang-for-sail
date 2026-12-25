@@ -368,6 +368,32 @@ def _get_mega_moe_symm_buffer(
         )
         buf = _MEGA_MOE_SYMM_BUFFER.get(key)
         if buf is None:
+            if (
+                _is_sail
+                and mma_type == "fp8xfp4"
+                and not channelwise
+                and num_shared_experts == 0
+            ):
+                from sglang.kernels.ops.sail_bundled_deepgemm import (
+                    get_bundled_w4a8_symm_buffer,
+                    is_sail_bundled_w4a8_megamoe_enabled,
+                    warmup_sail_bundled_w4a8_megamoe,
+                )
+
+                if is_sail_bundled_w4a8_megamoe_enabled():
+                    buf = get_bundled_w4a8_symm_buffer(
+                        group,
+                        num_experts,
+                        num_max_tokens_per_rank,
+                        num_topk,
+                        hidden,
+                        intermediate_hidden,
+                        num_shared_experts=0,
+                        activation=activation,
+                    )
+                    warmup_sail_bundled_w4a8_megamoe(buf)
+                    _MEGA_MOE_SYMM_BUFFER[key] = buf
+                    return buf
             # DeepGEMM shares the MMA name, but the scale layouts need distinct buffers.
             buffer_kwargs = {"quantization": "channelwise"} if channelwise else {}
             buf = deep_gemm.get_symm_buffer_for_mega_moe(
@@ -1076,8 +1102,31 @@ def run_mega_routed_experts(
 
     global_num_tokens = _mega_moe_global_tokens_hint(buf)
     mega_kwargs = {"recipe": (1, 1, 32)}
+    bundled_w4a8 = False
     if _is_sail:
-        if not (
+        from sglang.kernels.ops.sail_bundled_deepgemm import (
+            is_bundled_w4a8_symm_buffer,
+            sail_w4a8_mega_moe,
+            sail_w4a8_mega_moe_pre_dispatch,
+        )
+
+        bundled_w4a8 = is_bundled_w4a8_symm_buffer(buf)
+        if bundled_w4a8:
+            if not (
+                routing_in_buffer
+                and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
+            ):
+                sail_w4a8_mega_moe_pre_dispatch(
+                    hidden_states.contiguous(),
+                    topk_ids_in.contiguous(),
+                    topk_weights_in.contiguous(),
+                    buf.x,
+                    buf.x_sf,
+                    buf.topk_idx,
+                    buf.topk_weights,
+                    num_tokens=num_tokens,
+                )
+        elif not (
             mma_type == "mxf4xmxf4"
             and routing_in_buffer
             and _mega_moe_input_in_buffer(hidden_states, buf, num_tokens)
@@ -1201,7 +1250,9 @@ def run_mega_routed_experts(
         kernel_kwargs["shared_l1_weights"] = shared_l1_weights
         kernel_kwargs["shared_l2_weights"] = shared_l2_weights
     with _configure_mega_moe_deep_gemm_num_sms(deep_gemm):
-        if _is_sail:
+        if _is_sail and bundled_w4a8:
+            mega_moe_kernel = sail_w4a8_mega_moe
+        elif _is_sail:
             kernel_name = {
                 "mxf4xmxf4": "fp4_fp4_mega_moe",
                 "fp8xmxfp4": "fp8_fp4_mega_moe",
