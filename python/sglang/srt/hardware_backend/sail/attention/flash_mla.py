@@ -206,6 +206,7 @@ def flash_mla_sparse_fwd(
     topk_length: Optional[torch.Tensor] = None,
     *,
     use_legacy: bool = True,
+    q_pe: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse prefill attention on SAIL.
 
@@ -214,6 +215,7 @@ def flash_mla_sparse_fwd(
     if _import_error is not None:
         raise _IMPORT_ERROR from _import_error
 
+    extra = {"q_pe": q_pe} if q_pe is not None else {}
     return _flashmla.flash_mla_sparse_fwd(
         q,
         kv,
@@ -222,6 +224,7 @@ def flash_mla_sparse_fwd(
         d_v=d_v,
         attn_sink=attn_sink,
         topk_length=topk_length,
+        **extra,
     )
 
 

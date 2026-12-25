@@ -23,6 +23,10 @@
 #define SGL_TOPK 512
 #endif
 
+#ifndef SGL_TOPK_MAX_1PASS
+#define SGL_TOPK_MAX_1PASS 16384
+#endif
+
 namespace sglang {
 namespace {
 
@@ -50,9 +54,10 @@ constexpr uint32_t kSizePerStage = kElemPerStage * kBlockSize;             // 81
 constexpr uint32_t kCpAsyncBytes = kElemPerStage * sizeof(__nv_bfloat16);  // 16B
 
 constexpr uint32_t kMaxTies = kTopK;         // Must equal kTopK to cover all tie slots when scores are NaN
-constexpr uint32_t kMax1PassLength = 16384;  // single-pass register cap
-constexpr uint32_t kMax2PassLength = 2 * kMax1PassLength;  // 32768
-constexpr uint32_t kVecsPerThread = 4;
+constexpr uint32_t kMax1PassLength = SGL_TOPK_MAX_1PASS;   // single-pass register cap
+constexpr uint32_t kMax2PassLength = 2 * kMax1PassLength;  // 2-pass register+smem cap
+constexpr uint32_t kVecsPerThread = kMax1PassLength / (kBlockSize * 4);
+static_assert(kVecsPerThread * kBlockSize * 4 == kMax1PassLength, "kMax1PassLength must be a multiple of 4*kBlockSize");
 
 }  // namespace prefill_bf16
 
@@ -64,6 +69,7 @@ struct TopKPrefillBF16Params {
   const int32_t* __restrict__ row_starts;
   const int32_t* __restrict__ row_ends;
   const int32_t* __restrict__ page_table;
+  const int32_t* __restrict__ req_idx;  // optional [batch] query -> request row map
   int32_t* __restrict__ page_indices;
   int32_t* __restrict__ raw_indices;  // optional, may be nullptr
   const int64_t score_stride;
@@ -151,13 +157,33 @@ constexpr size_t kStreamingBF16Smem = sizeof(PrefillBF16Smem) > kRadixBF16Smem ?
 // Helpers
 // ============================================================
 
+constexpr uint32_t kBF16ZeroBin12 = 0x800u;
+
+SGL_DEVICE bool bf16_bits_is_nan_pf(uint16_t u) {
+  return (u & 0x7FFFu) > 0x7F80u;
+}
+
+// Exact IEEE radix total-order 16-bit key for non-NaN BF16 values (+0.0 -> 0x8000 > -0.0 -> 0x7fff).
+SGL_DEVICE uint16_t bf16_bits_to_order_key16_pf(uint16_t u) {
+  return (u & 0x8000u) ? static_cast<uint16_t>(~u) : static_cast<uint16_t>(u | 0x8000u);
+}
+
+SGL_DEVICE uint16_t bf16_to_order_key16_pf(__nv_bfloat16 b) {
+  return bf16_bits_to_order_key16_pf(__bfloat16_as_ushort(b));
+}
+
+SGL_DEVICE uint16_t bf16_float_to_order_key16_pf(float x) {
+  return bf16_bits_to_order_key16_pf(static_cast<uint16_t>(__float_as_uint(x) >> 16));
+}
+
 template <uint32_t kBits>
-SGL_DEVICE uint32_t extract_coarse_bin_pf(float x) {
-  // Order-preserving fp32->fp16->uint16 mapping, then top-kBits as bin idx.
+SGL_DEVICE uint32_t extract_coarse_bin_fp16_pf(float x) {
+  // Order-preserving fp32->fp16->uint16 mapping (6 mantissa bits = 64 bins/octave),
+  // strictly monotone w.r.t. bf16_bits_to_order_key16_pf (+0.0 -> 0x800, -0.0 -> 0x7ff).
   __half h = __float2half_rn(x);
   uint16_t bits = __half_as_ushort(h);
-  uint16_t key = (bits & 0x8000) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000);
-  return key >> (16 - kBits);
+  uint16_t key = (bits & 0x8000u) ? static_cast<uint16_t>(~bits) : static_cast<uint16_t>(bits | 0x8000u);
+  return static_cast<uint32_t>(key) >> (16 - kBits);
 }
 
 SGL_DEVICE int32_t page_to_indices_pf(const int32_t* __restrict__ page_table, uint32_t i, uint32_t page_bits) {
@@ -187,6 +213,214 @@ SGL_DEVICE uint32_t warp_inclusive_sum_pf(uint32_t lane_id, uint32_t val) {
   return val;
 }
 
+SGL_DEVICE uint32_t block_exclusive_prefix_pf(
+    uint32_t val, uint32_t lane_id, uint32_t warp_id, uint32_t* warp_sum_smem, uint32_t& block_total) {
+  const uint32_t warp_inc = warp_inclusive_sum_pf(lane_id, val);
+  const uint32_t warp_exc = warp_inc - val;
+  if (lane_id == 31u) {
+    warp_sum_smem[warp_id] = warp_inc;
+  }
+  __syncthreads();
+  const uint32_t w = warp_sum_smem[lane_id];
+  const uint32_t w_inc = warp_inclusive_sum_pf(lane_id, w);
+  const uint32_t warp_base = __shfl_sync(0xFFFFFFFFu, w_inc - w, warp_id);
+  block_total = __shfl_sync(0xFFFFFFFFu, w_inc, 31);
+  __syncthreads();
+  return warp_base + warp_exc;
+}
+
+// Linear-time O(num_ties) exact BF16 tie resolver for 64 < num_ties <= kMaxTies (<= 2 * kBlockSize),
+// replacing the O(num_ties^2) comparison loop while breaking exact BF16 ties by ascending index.
+SGL_DEVICE static void resolve_tie_buffer_gt64_bf16_pf(
+    uint32_t num_ties,
+    uint32_t num_above,
+    uint32_t topk_remain,
+    const TieV3* tie_buffer,
+    uint32_t* histogram,
+    uint32_t* warp_sum,
+    uint32_t* counter_eq,
+    int32_t* __restrict__ s_topk_indices) {
+  static_assert(prefill_bf16::kMaxTies <= 2u * prefill_bf16::kBlockSize);
+  const uint32_t tx = threadIdx.x;
+  const uint32_t lane_id = tx & 31u;
+  const uint32_t warp_id = tx >> 5u;
+
+  const bool v0 = (tx < num_ties);
+  const uint32_t idx0 = v0 ? tie_buffer[tx].idx : 0xFFFFFFFFu;
+  const uint32_t key0 = v0 ? static_cast<uint32_t>(bf16_float_to_order_key16_pf(tie_buffer[tx].score)) : 0u;
+  const bool v1 = (tx + prefill_bf16::kBlockSize < num_ties);
+  const uint32_t idx1 = v1 ? tie_buffer[tx + prefill_bf16::kBlockSize].idx : 0xFFFFFFFFu;
+  const uint32_t key1 =
+      v1 ? static_cast<uint32_t>(bf16_float_to_order_key16_pf(tie_buffer[tx + prefill_bf16::kBlockSize].score)) : 0u;
+  __syncthreads();  // tie_buffer is now in registers; unioned histogram[0..4095] is free.
+
+  // Step A: 12-bit BF16 key prefix (key >> 4) across all <= 2048 ties
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    histogram[tx * 4u + i] = 0u;
+  }
+  __syncthreads();
+  if (v0) atomicAdd(&histogram[key0 >> 4], 1u);
+  if (v1) atomicAdd(&histogram[key1 >> 4], 1u);
+  __syncthreads();
+
+  uint32_t k12_cnt[4];
+  uint32_t k12_sum = 0u;
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    k12_cnt[i] = histogram[tx * 4u + i];
+    k12_sum += k12_cnt[i];
+  }
+  uint32_t dummy_tot = 0u;
+  uint32_t k12_prefix = block_exclusive_prefix_pf(k12_sum, lane_id, warp_id, warp_sum, dummy_tot);
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    k12_prefix += k12_cnt[i];
+    const uint32_t above12 = num_ties - k12_prefix;
+    if (above12 < topk_remain && above12 + k12_cnt[i] >= topk_remain) {
+      warp_sum[0] = tx * 4u + i;
+      warp_sum[1] = above12;
+    }
+  }
+  __syncthreads();
+  const uint32_t thr_k12 = warp_sum[0];
+  const uint32_t above_k12 = warp_sum[1];
+
+  // Step B: 16 sub-bins (key & 15) inside thr_k12
+  if (tx < 512u) {
+    histogram[tx] = 0u;
+  }
+  if (tx == 0u) {
+    *counter_eq = 0u;
+  }
+  __syncthreads();
+
+  if (v0 && (key0 >> 4) == thr_k12) atomicAdd(&histogram[lane_id * 16u + (key0 & 15u)], 1u);
+  if (v1 && (key1 >> 4) == thr_k12) atomicAdd(&histogram[lane_id * 16u + (key1 & 15u)], 1u);
+  __syncthreads();
+
+  if (tx < 16u) {
+    uint32_t s = 0u;
+#pragma unroll
+    for (uint32_t b = 0; b < 32u; ++b) {
+      s += histogram[b * 16u + tx];
+    }
+    warp_sum[tx] = s;
+  }
+  __syncthreads();
+
+  if (tx == 0u) {
+    uint32_t above = above_k12;
+    for (int sub = 15; sub >= 0; --sub) {
+      const uint32_t cnt = warp_sum[sub];
+      if (above < topk_remain && above + cnt >= topk_remain) {
+        warp_sum[16] = (thr_k12 << 4) | static_cast<uint32_t>(sub);
+        warp_sum[17] = above;
+        warp_sum[18] = cnt;
+        break;
+      }
+      above += cnt;
+    }
+  }
+  __syncthreads();
+
+  const uint32_t thr_key16 = warp_sum[16];
+  const uint32_t above_sub = warp_sum[17];
+  const uint32_t equal_sub = warp_sum[18];
+  const uint32_t need_sub = topk_remain - above_sub;
+
+  if (equal_sub <= need_sub) {
+    if (v0 && key0 >= thr_key16) {
+      s_topk_indices[num_above + atomicAdd(counter_eq, 1u)] = static_cast<int32_t>(idx0);
+    }
+    if (v1 && key1 >= thr_key16) {
+      s_topk_indices[num_above + atomicAdd(counter_eq, 1u)] = static_cast<int32_t>(idx1);
+    }
+    return;
+  }
+
+  if (v0 && key0 > thr_key16) {
+    s_topk_indices[num_above + atomicAdd(counter_eq, 1u)] = static_cast<int32_t>(idx0);
+  }
+  if (v1 && key1 > thr_key16) {
+    s_topk_indices[num_above + atomicAdd(counter_eq, 1u)] = static_cast<int32_t>(idx1);
+  }
+  __syncthreads();
+
+  // Select the `need_sub` smallest distinct indices among elements with key == thr_key16.
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    histogram[tx * 4u + i] = 0u;
+  }
+  if (tx == 0u) {
+    *counter_eq = 0u;
+  }
+  __syncthreads();
+
+  const bool eq0 = v0 && (key0 == thr_key16);
+  const bool eq1 = v1 && (key1 == thr_key16);
+  if (eq0) atomicAdd(&histogram[idx0 >> 12], 1u);
+  if (eq1) atomicAdd(&histogram[idx1 >> 12], 1u);
+  __syncthreads();
+
+  uint32_t hi_cnt[4];
+  uint32_t hi_sum = 0u;
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    hi_cnt[i] = histogram[tx * 4u + i];
+    hi_sum += hi_cnt[i];
+  }
+  uint32_t hi_prefix = block_exclusive_prefix_pf(hi_sum, lane_id, warp_id, warp_sum, dummy_tot);
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    if (hi_prefix < need_sub && hi_prefix + hi_cnt[i] >= need_sub) {
+      warp_sum[0] = tx * 4u + i;
+      warp_sum[1] = hi_prefix;
+    }
+    hi_prefix += hi_cnt[i];
+  }
+  __syncthreads();
+
+  const uint32_t thr_hi = warp_sum[0];
+  const uint32_t below_hi = warp_sum[1];
+  const uint32_t need_lo = need_sub - below_hi;
+
+  if (eq0 && (idx0 >> 12) < thr_hi) {
+    s_topk_indices[num_above + above_sub + atomicAdd(counter_eq, 1u)] = static_cast<int32_t>(idx0);
+  }
+  if (eq1 && (idx1 >> 12) < thr_hi) {
+    s_topk_indices[num_above + above_sub + atomicAdd(counter_eq, 1u)] = static_cast<int32_t>(idx1);
+  }
+  __syncthreads();
+
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    histogram[tx * 4u + i] = 0u;
+  }
+  __syncthreads();
+
+  if (eq0 && (idx0 >> 12) == thr_hi) histogram[idx0 & 4095u] = 1u;
+  if (eq1 && (idx1 >> 12) == thr_hi) histogram[idx1 & 4095u] = 1u;
+  __syncthreads();
+
+  uint32_t lo_cnt[4];
+  uint32_t lo_sum = 0u;
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    lo_cnt[i] = histogram[tx * 4u + i];
+    lo_sum += lo_cnt[i];
+  }
+  uint32_t lo_prefix = block_exclusive_prefix_pf(lo_sum, lane_id, warp_id, warp_sum, dummy_tot);
+#pragma unroll
+  for (uint32_t i = 0; i < 4u; ++i) {
+    if (lo_cnt[i] != 0u && lo_prefix < need_lo) {
+      s_topk_indices[num_above + above_sub + below_hi + lo_prefix] =
+          static_cast<int32_t>((thr_hi << 12) | (tx * 4u + i));
+    }
+    lo_prefix += lo_cnt[i];
+  }
+}
+
 // ============================================================
 // stream_pass_bf16
 //
@@ -200,7 +434,7 @@ SGL_DEVICE uint32_t warp_inclusive_sum_pf(uint32_t lane_id, uint32_t val) {
 // aligned row start can still be served by 16B cp.async.
 // ============================================================
 template <bool kIsScatter>
-SGL_DEVICE static void stream_pass_bf16(
+SGL_DEVICE static bool stream_pass_bf16(
     const __nv_bfloat16* __restrict__ scores_bf16,
     const uint32_t base_offset,
     const uint32_t length,
@@ -209,8 +443,11 @@ SGL_DEVICE static void stream_pass_bf16(
     PrefillBF16Smem* smem) {
   using namespace prefill_bf16;
   const auto tx = threadIdx.x;
+  const auto lane_id = tx & 31u;
   const auto total = base_offset + length;
   const auto num_iters = cdiv_pf(total, kSizePerStage);
+  uint32_t zero_cnt = 0u;
+  uint32_t has_nan = 0u;
 
   auto issue_stage = [&](uint32_t s) {
     // Always issues a commit even when out of range, so callers can
@@ -271,8 +508,11 @@ SGL_DEVICE static void stream_pass_bf16(
 #pragma unroll
       for (uint32_t e = 0; e < kElemPerStage; ++e) {
         const uint32_t local = tx * kElemPerStage + e;
-        const float val = __bfloat162float(smem->bf16_buffer[buf][local]);
-        const uint32_t bin = extract_coarse_bin_pf<kHistBits>(val);
+        const __nv_bfloat16 bval = smem->bf16_buffer[buf][local];
+        const uint16_t u = __bfloat16_as_ushort(bval);
+        has_nan |= static_cast<uint32_t>(bf16_bits_is_nan_pf(u));
+        const float fval = __bfloat162float(bval);
+        const uint32_t bin = extract_coarse_bin_fp16_pf<kHistBits>(fval);
 
         if constexpr (kIsScatter) {
           if (bin > thr_bin) {
@@ -283,11 +523,15 @@ SGL_DEVICE static void stream_pass_bf16(
           } else if (bin == thr_bin) {
             const auto pos = atomicAdd(&smem->counter_eq, 1u);
             if (pos < kMaxTies) {
-              smem->tie_buffer[pos] = TieV3{.idx = idx_base + local, .score = val};
+              smem->tie_buffer[pos] = TieV3{.idx = idx_base + local, .score = fval};
             }
           }
         } else {
-          atomicAdd(&smem->histogram[bin], 1u);
+          if (bin == kBF16ZeroBin12) {
+            ++zero_cnt;
+          } else {
+            atomicAdd(&smem->histogram[bin], 1u);
+          }
         }
       }
     } else {
@@ -302,8 +546,11 @@ SGL_DEVICE static void stream_pass_bf16(
         const uint32_t global_idx = w - base_offset;
         if (global_idx >= length) continue;
 
-        const float val = __bfloat162float(smem->bf16_buffer[buf][local]);
-        const uint32_t bin = extract_coarse_bin_pf<kHistBits>(val);
+        const __nv_bfloat16 bval = smem->bf16_buffer[buf][local];
+        const uint16_t u = __bfloat16_as_ushort(bval);
+        has_nan |= static_cast<uint32_t>(bf16_bits_is_nan_pf(u));
+        const float fval = __bfloat162float(bval);
+        const uint32_t bin = extract_coarse_bin_fp16_pf<kHistBits>(fval);
 
         if constexpr (kIsScatter) {
           if (bin > thr_bin) {
@@ -314,11 +561,15 @@ SGL_DEVICE static void stream_pass_bf16(
           } else if (bin == thr_bin) {
             const auto pos = atomicAdd(&smem->counter_eq, 1u);
             if (pos < kMaxTies) {
-              smem->tie_buffer[pos] = TieV3{.idx = global_idx, .score = val};
+              smem->tie_buffer[pos] = TieV3{.idx = global_idx, .score = fval};
             }
           }
         } else {
-          atomicAdd(&smem->histogram[bin], 1u);
+          if (bin == kBF16ZeroBin12) {
+            ++zero_cnt;
+          } else {
+            atomicAdd(&smem->histogram[bin], 1u);
+          }
         }
       }
     }
@@ -330,9 +581,16 @@ SGL_DEVICE static void stream_pass_bf16(
     __pipeline_commit();
   }
 
+  if constexpr (!kIsScatter) {
+    zero_cnt = device::warp::reduce_sum(zero_cnt);
+    if (lane_id == 0u && zero_cnt > 0u) {
+      atomicAdd(&smem->histogram[kBF16ZeroBin12], zero_cnt);
+    }
+  }
+
   // Drain any extra in-flight prefetches issued past num_iters.
   __pipeline_wait_prior(0);
-  __syncthreads();
+  return __syncthreads_or(has_nan != 0u) != 0;
 }
 
 // ============================================================
@@ -392,7 +650,7 @@ SGL_DEVICE static void scatter_pass_bf16_warp_steal(
 #pragma unroll
         for (uint32_t e = 0; e < kElemPerStage; ++e) {
           const float fval = __bfloat162float(vals[e]);
-          const uint32_t bin = extract_coarse_bin_pf<kHistBits>(fval);
+          const uint32_t bin = extract_coarse_bin_fp16_pf<kHistBits>(fval);
 
           if (bin > thr_bin) {
             const auto pos = atomicAdd(&smem->counter_gt, 1u);
@@ -415,7 +673,7 @@ SGL_DEVICE static void scatter_pass_bf16_warp_steal(
           if (global_idx >= length) continue;
 
           const float fval = __bfloat162float(vals[e]);
-          const uint32_t bin = extract_coarse_bin_pf<kHistBits>(fval);
+          const uint32_t bin = extract_coarse_bin_fp16_pf<kHistBits>(fval);
 
           if (bin > thr_bin) {
             const auto pos = atomicAdd(&smem->counter_gt, 1u);
@@ -439,7 +697,7 @@ SGL_DEVICE static void scatter_pass_bf16_warp_steal(
         if (global_idx >= length) continue;
 
         const float fval = __bfloat162float(scores_bf16[w]);
-        const uint32_t bin = extract_coarse_bin_pf<kHistBits>(fval);
+        const uint32_t bin = extract_coarse_bin_fp16_pf<kHistBits>(fval);
 
         if (bin > thr_bin) {
           const auto pos = atomicAdd(&smem->counter_gt, 1u);
@@ -601,19 +859,9 @@ SGL_DEVICE static void tie_handle_and_transform_bf16(
         }
       }
     } else {
-      // Generic path: each warp independently ranks one target at a time.
-      for (uint32_t i = warp_id; i < num_ties; i += kNumWarps) {
-        const auto target = smem->tie_buffer[i];
-        uint32_t local_rank = 0;
-        for (uint32_t j = lane_id; j < num_ties; j += 32) {
-          const auto t = smem->tie_buffer[j];
-          if (is_greater(t, target)) ++local_rank;
-        }
-        const auto rank = device::warp::reduce_sum(local_rank);
-        if (lane_id == 0 && rank < topk_remain) {
-          s_topk_indices[num_above + rank] = static_cast<int32_t>(target.idx);
-        }
-      }
+      resolve_tie_buffer_gt64_bf16_pf(
+          num_ties, num_above, topk_remain, smem->tie_buffer, smem->histogram, smem->warp_sum, &smem->counter_eq,
+          s_topk_indices);
     }
   }
   __syncthreads();
@@ -691,16 +939,27 @@ SGL_DEVICE void register_topk_bf16_pf(
     __syncthreads();
   }
 
-  // Load scores into registers (bf16 -> float cast per element)
+  // Load scores into registers (coalesced 8B uint2 load when 8B-aligned, else scalar fallback)
   Vec4PF local[prefill_bf16::kVecsPerThread];
+  const bool scores_aligned8 = (reinterpret_cast<uintptr_t>(scores) & 7u) == 0u;
 #pragma unroll
   for (uint32_t v = 0; v < prefill_bf16::kVecsPerThread; ++v) {
     const uint32_t base = (tx + v * prefill_bf16::kBlockSize) * 4;
     if (base >= length) break;
+    if (scores_aligned8 && base + 4 <= length) {
+      const uint2 pk = *reinterpret_cast<const uint2*>(scores + base);
+      const __nv_bfloat162 p0 = *reinterpret_cast<const __nv_bfloat162*>(&pk.x);
+      const __nv_bfloat162 p1 = *reinterpret_cast<const __nv_bfloat162*>(&pk.y);
+      local[v][0] = __bfloat162float(__low2bfloat16(p0));
+      local[v][1] = __bfloat162float(__high2bfloat16(p0));
+      local[v][2] = __bfloat162float(__low2bfloat16(p1));
+      local[v][3] = __bfloat162float(__high2bfloat16(p1));
+    } else {
 #pragma unroll
-    for (uint32_t e = 0; e < 4; ++e) {
-      const uint32_t idx = base + e;
-      local[v][e] = (idx < length) ? static_cast<float>(scores[idx]) : 0.0f;
+      for (uint32_t e = 0; e < 4; ++e) {
+        const uint32_t idx = base + e;
+        local[v][e] = (idx < length) ? static_cast<float>(scores[idx]) : 0.0f;
+      }
     }
   }
 
@@ -719,9 +978,9 @@ SGL_DEVICE void register_topk_bf16_pf(
       __pipeline_commit();  // keep the commit/wait pairing below intact
     } else {
       // Issue async copies: each thread copies kElemPerStage (8) bf16 elements per round.
-      // extra_length is at most kMax1PassLength (16384) and kSizePerStage = 8192, so at most 2 rounds.
-#pragma unroll 2
-      for (uint32_t r = 0; r < 2; ++r) {
+      constexpr uint32_t kStageRounds = prefill_bf16::kMax1PassLength / prefill_bf16::kSizePerStage;
+#pragma unroll
+      for (uint32_t r = 0; r < kStageRounds; ++r) {
         const uint32_t global_base = r * prefill_bf16::kSizePerStage + tx * prefill_bf16::kElemPerStage;
         if (global_base + prefill_bf16::kElemPerStage <= extra_length) {
           __pipeline_memcpy_async(&smem->bf16_stage[global_base], &src[global_base], prefill_bf16::kCpAsyncBytes);
@@ -738,7 +997,9 @@ SGL_DEVICE void register_topk_bf16_pf(
     }
   }
 
-  // Accumulate histogram via shared-memory atomics
+  // Accumulate histogram via shared-memory atomics (coalescing zero-bin hits per warp)
+  uint32_t zero_cnt = 0u;
+  uint32_t has_nan = 0u;
 #pragma unroll
   for (uint32_t v = 0; v < prefill_bf16::kVecsPerThread; ++v) {
 #pragma unroll
@@ -747,7 +1008,14 @@ SGL_DEVICE void register_topk_bf16_pf(
         const uint32_t idx = (tx + v * prefill_bf16::kBlockSize) * 4 + e;
         if (idx >= length) goto LABEL_ACC_FINISH;
       }
-      atomicAdd(&smem->histogram[extract_coarse_bin_pf<prefill_bf16::kHistBits>(local[v][e])], 1);
+      const uint16_t u = static_cast<uint16_t>(__float_as_uint(local[v][e]) >> 16);
+      has_nan |= static_cast<uint32_t>(bf16_bits_is_nan_pf(u));
+      const uint32_t bin = extract_coarse_bin_fp16_pf<prefill_bf16::kHistBits>(local[v][e]);
+      if (bin == kBF16ZeroBin12) {
+        ++zero_cnt;
+      } else {
+        atomicAdd(&smem->histogram[bin], 1);
+      }
     }
   }
   if constexpr (kIs2Pass) {
@@ -760,19 +1028,47 @@ SGL_DEVICE void register_topk_bf16_pf(
     const uint32_t pair_len = extra_length / 2;
     for (uint32_t i = tx; i < pair_len; i += prefill_bf16::kBlockSize) {
       const __nv_bfloat162 pair = bf16_pairs[i];
-      const float val0 = __bfloat162float(__low2bfloat16(pair));
-      const float val1 = __bfloat162float(__high2bfloat16(pair));
-      atomicAdd(&smem->histogram[extract_coarse_bin_pf<prefill_bf16::kHistBits>(val0)], 1);
-      atomicAdd(&smem->histogram[extract_coarse_bin_pf<prefill_bf16::kHistBits>(val1)], 1);
+      const __nv_bfloat16 b0 = __low2bfloat16(pair);
+      const __nv_bfloat16 b1 = __high2bfloat16(pair);
+      const uint16_t u0 = __bfloat16_as_ushort(b0);
+      const uint16_t u1 = __bfloat16_as_ushort(b1);
+      has_nan |= static_cast<uint32_t>(bf16_bits_is_nan_pf(u0) || bf16_bits_is_nan_pf(u1));
+      const uint32_t bin0 = extract_coarse_bin_fp16_pf<prefill_bf16::kHistBits>(__bfloat162float(b0));
+      const uint32_t bin1 = extract_coarse_bin_fp16_pf<prefill_bf16::kHistBits>(__bfloat162float(b1));
+      if (bin0 == kBF16ZeroBin12) {
+        ++zero_cnt;
+      } else {
+        atomicAdd(&smem->histogram[bin0], 1);
+      }
+      if (bin1 == kBF16ZeroBin12) {
+        ++zero_cnt;
+      } else {
+        atomicAdd(&smem->histogram[bin1], 1);
+      }
     }
     // Handle trailing odd element
     if ((extra_length & 1) && tx == 0) {
-      const float val = __bfloat162float(smem->bf16_stage[extra_length - 1]);
-      atomicAdd(&smem->histogram[extract_coarse_bin_pf<prefill_bf16::kHistBits>(val)], 1);
+      const __nv_bfloat16 b = smem->bf16_stage[extra_length - 1];
+      const uint16_t u = __bfloat16_as_ushort(b);
+      has_nan |= static_cast<uint32_t>(bf16_bits_is_nan_pf(u));
+      const uint32_t bin = extract_coarse_bin_fp16_pf<prefill_bf16::kHistBits>(__bfloat162float(b));
+      if (bin == kBF16ZeroBin12) {
+        ++zero_cnt;
+      } else {
+        atomicAdd(&smem->histogram[bin], 1);
+      }
     }
   }
 [[maybe_unused]] LABEL_ACC_FINISH:
-  __syncthreads();
+  zero_cnt = device::warp::reduce_sum(zero_cnt);
+  if (lane_id == 0u && zero_cnt > 0u) {
+    atomicAdd(&smem->histogram[kBF16ZeroBin12], zero_cnt);
+  }
+  if (__syncthreads_or(has_nan != 0u)) {
+    device::legacy_radix_topk::select<prefill_bf16::kBlockSize, prefill_bf16::kTopK, 8192>(
+        scores, indices, 0, static_cast<int>(length), prefill_bf16::kTopK);
+    return;
+  }
 
   // Phase 2: Exclusive prefix scan -> find threshold bin
   {
@@ -813,14 +1109,238 @@ SGL_DEVICE void register_topk_bf16_pf(
     __syncthreads();
   }
 
-  const auto [thr_bin, num_above, num_equal] = smem->match;
+  const auto [thr_bin_fp16, num_above_fp16, num_equal] = smem->match;
   if (num_equal > prefill_bf16::kMaxTies) {
-    device::legacy_radix_topk::select<prefill_bf16::kBlockSize, prefill_bf16::kTopK, 8192>(
-        scores, indices, 0, static_cast<int>(length), prefill_bf16::kTopK);
+    // Two-stage exact BF16 16-bit key resolution in registers + smem (zero HBM re-reads):
+    // Stage 1: full 12-bit BF16 coarse histogram (key16 >> 4) -> thr_bin_bf16, num_above
+    {
+      typename RegisterTopKSmemPF::HistVec hist_vec;
+      hist_vec.fill(0);
+      smem->histogram_vec[tx] = hist_vec;
+      __syncthreads();
+    }
+    uint32_t z12_cnt = 0u;
+#pragma unroll
+    for (uint32_t v = 0; v < prefill_bf16::kVecsPerThread; ++v) {
+#pragma unroll
+      for (uint32_t e = 0; e < 4; ++e) {
+        const uint32_t idx = (tx + v * prefill_bf16::kBlockSize) * 4 + e;
+        if constexpr (!kIs2Pass) {
+          if (idx >= length) break;
+        }
+        const uint32_t b12 = static_cast<uint32_t>(bf16_float_to_order_key16_pf(local[v][e])) >> 4;
+        if (b12 == kBF16ZeroBin12) ++z12_cnt;
+        else atomicAdd(&smem->histogram[b12], 1u);
+      }
+    }
+    if constexpr (kIs2Pass) {
+      const uint32_t extra_length = length - prefill_bf16::kMax1PassLength;
+      for (uint32_t i = tx; i < extra_length; i += prefill_bf16::kBlockSize) {
+        const uint32_t b12 = static_cast<uint32_t>(bf16_to_order_key16_pf(smem->bf16_stage[i])) >> 4;
+        if (b12 == kBF16ZeroBin12) ++z12_cnt;
+        else atomicAdd(&smem->histogram[b12], 1u);
+      }
+    }
+    z12_cnt = device::warp::reduce_sum(z12_cnt);
+    if (lane_id == 0u && z12_cnt > 0u) atomicAdd(&smem->histogram[kBF16ZeroBin12], z12_cnt);
+    __syncthreads();
+
+    {
+      constexpr uint32_t kItems = prefill_bf16::kHistBins / prefill_bf16::kBlockSize;
+      uint32_t orig[kItems];
+      const auto hist_vec = smem->histogram_vec[tx];
+      uint32_t tmp_sum = 0u;
+#pragma unroll
+      for (uint32_t i = 0; i < kItems; ++i) {
+        orig[i] = hist_vec[i];
+        tmp_sum += orig[i];
+      }
+      uint32_t dummy_tot = 0u;
+      uint32_t psum = block_exclusive_prefix_pf(tmp_sum, lane_id, warp_id, smem->warp_sum, dummy_tot);
+#pragma unroll
+      for (uint32_t i = 0; i < kItems; ++i) {
+        psum += orig[i];
+        const auto above = length - psum;
+        if (above < prefill_bf16::kTopK && above + orig[i] >= prefill_bf16::kTopK) {
+          smem->match = {.bin = tx * kItems + i, .above_count = above, .equal_count = orig[i]};
+        }
+      }
+      __syncthreads();
+    }
+    const uint32_t thr_bin = smem->match.bin;
+    const uint32_t num_above = smem->match.above_count;
+
+    // Stage 2: Exact 16-sub-bin BF16 resolution inside thr_bin
+    if (tx < 512u) {
+      smem->histogram[tx] = 0u;
+    }
+    __syncthreads();
+
+    uint32_t sub0_cnt = 0u;
+#pragma unroll
+    for (uint32_t v = 0; v < prefill_bf16::kVecsPerThread; ++v) {
+#pragma unroll
+      for (uint32_t e = 0; e < 4; ++e) {
+        const uint32_t idx = (tx + v * prefill_bf16::kBlockSize) * 4 + e;
+        if constexpr (!kIs2Pass) {
+          if (idx >= length) break;
+        }
+        const uint32_t key16 = bf16_float_to_order_key16_pf(local[v][e]);
+        if ((key16 >> 4) == thr_bin) {
+          const uint32_t sub = key16 & 15u;
+          if (sub == 0u) {
+            ++sub0_cnt;
+          } else {
+            atomicAdd(&smem->histogram[lane_id * 16u + sub], 1u);
+          }
+        }
+      }
+    }
+    if constexpr (kIs2Pass) {
+      const uint32_t extra_length = length - prefill_bf16::kMax1PassLength;
+      for (uint32_t i = tx; i < extra_length; i += prefill_bf16::kBlockSize) {
+        const uint32_t key16 = bf16_to_order_key16_pf(smem->bf16_stage[i]);
+        if ((key16 >> 4) == thr_bin) {
+          const uint32_t sub = key16 & 15u;
+          if (sub == 0u) {
+            ++sub0_cnt;
+          } else {
+            atomicAdd(&smem->histogram[lane_id * 16u + sub], 1u);
+          }
+        }
+      }
+    }
+    sub0_cnt = device::warp::reduce_sum(sub0_cnt);
+    if (lane_id == 0u && sub0_cnt > 0u) {
+      atomicAdd(&smem->histogram[0], sub0_cnt);
+    }
+    __syncthreads();
+
+    if (tx < 16u) {
+      uint32_t s = 0u;
+#pragma unroll
+      for (uint32_t b = 0; b < 32u; ++b) {
+        s += smem->histogram[b * 16u + tx];
+      }
+      smem->warp_sum[tx] = s;
+    }
+    __syncthreads();
+
+    if (tx == 0u) {
+      uint32_t above = num_above;
+      for (int sub = 15; sub >= 0; --sub) {
+        const uint32_t cnt = smem->warp_sum[sub];
+        if (above < prefill_bf16::kTopK && above + cnt >= prefill_bf16::kTopK) {
+          smem->match = {
+              .bin = (thr_bin << 4) | static_cast<uint32_t>(sub),
+              .above_count = above,
+              .equal_count = cnt,
+          };
+          break;
+        }
+        above += cnt;
+      }
+      smem->counter_gt = 0u;
+      smem->counter_eq = 0u;
+    }
+    __syncthreads();
+
+    const uint32_t thr_key16 = smem->match.bin;
+    const uint32_t above_exact = smem->match.above_count;
+    const uint32_t equal_exact = smem->match.equal_count;
+    const uint32_t need_exact = prefill_bf16::kTopK - above_exact;
+    const bool all_ties_fit = (equal_exact <= need_exact);
+    uint32_t eq_seen = 0u;
+
+    for (uint32_t v = 0; v < prefill_bf16::kVecsPerThread; ++v) {
+      const uint32_t chunk_base = v * prefill_bf16::kBlockSize * 4u;
+      if (chunk_base >= length) break;
+      uint32_t my_eq_cnt = 0u;
+      uint32_t eq_mask = 0u;
+#pragma unroll
+      for (uint32_t e = 0; e < 4; ++e) {
+        const uint32_t idx = chunk_base + tx * 4u + e;
+        if (idx < length) {
+          const uint32_t key16 = bf16_float_to_order_key16_pf(local[v][e]);
+          if (key16 > thr_key16) {
+            indices[atomicAdd(&smem->counter_gt, 1u)] = static_cast<int32_t>(idx);
+          } else if (key16 == thr_key16) {
+            if (all_ties_fit) {
+              const auto pos = atomicAdd(&smem->counter_eq, 1u);
+              if (above_exact + pos < prefill_bf16::kTopK) {
+                indices[above_exact + pos] = static_cast<int32_t>(idx);
+              }
+            } else if (eq_seen < need_exact) {
+              ++my_eq_cnt;
+              eq_mask |= (1u << e);
+            }
+          }
+        }
+      }
+      if (!all_ties_fit && eq_seen < need_exact) {
+        uint32_t chunk_eq_total = 0u;
+        uint32_t rank = eq_seen + block_exclusive_prefix_pf(my_eq_cnt, lane_id, warp_id, smem->warp_sum, chunk_eq_total);
+#pragma unroll
+        for (uint32_t e = 0; e < 4; ++e) {
+          if ((eq_mask & (1u << e)) && rank < need_exact) {
+            indices[above_exact + rank] = static_cast<int32_t>(chunk_base + tx * 4u + e);
+            ++rank;
+          }
+        }
+        eq_seen += chunk_eq_total;
+      }
+    }
+
+    if constexpr (kIs2Pass) {
+      const uint32_t extra_length = length - prefill_bf16::kMax1PassLength;
+      for (uint32_t v = 0; v < prefill_bf16::kVecsPerThread; ++v) {
+        const uint32_t stage_chunk = v * prefill_bf16::kBlockSize * 4u;
+        if (stage_chunk >= extra_length) break;
+        uint32_t my_eq_cnt = 0u;
+        uint32_t eq_mask = 0u;
+#pragma unroll
+        for (uint32_t e = 0; e < 4; ++e) {
+          const uint32_t stage_idx = stage_chunk + tx * 4u + e;
+          if (stage_idx < extra_length) {
+            const uint32_t idx = prefill_bf16::kMax1PassLength + stage_idx;
+            const uint32_t key16 = bf16_to_order_key16_pf(smem->bf16_stage[stage_idx]);
+            if (key16 > thr_key16) {
+              indices[atomicAdd(&smem->counter_gt, 1u)] = static_cast<int32_t>(idx);
+            } else if (key16 == thr_key16) {
+              if (all_ties_fit) {
+                const auto pos = atomicAdd(&smem->counter_eq, 1u);
+                if (above_exact + pos < prefill_bf16::kTopK) {
+                  indices[above_exact + pos] = static_cast<int32_t>(idx);
+                }
+              } else if (eq_seen < need_exact) {
+                ++my_eq_cnt;
+                eq_mask |= (1u << e);
+              }
+            }
+          }
+        }
+        if (!all_ties_fit && eq_seen < need_exact) {
+          uint32_t chunk_eq_total = 0u;
+          uint32_t rank =
+              eq_seen + block_exclusive_prefix_pf(my_eq_cnt, lane_id, warp_id, smem->warp_sum, chunk_eq_total);
+#pragma unroll
+          for (uint32_t e = 0; e < 4; ++e) {
+            if ((eq_mask & (1u << e)) && rank < need_exact) {
+              indices[above_exact + rank] =
+                  static_cast<int32_t>(prefill_bf16::kMax1PassLength + stage_chunk + tx * 4u + e);
+              ++rank;
+            }
+          }
+          eq_seen += chunk_eq_total;
+        }
+      }
+    }
     return;
   }
 
   // Phase 3: Scatter
+  const uint32_t thr_bin = thr_bin_fp16;
+  const uint32_t num_above = num_above_fp16;
   constexpr uint32_t kMaxTolerance = 0;
   const bool need_tiebreak = (num_equal + num_above > prefill_bf16::kTopK + kMaxTolerance);
   const auto topk_indices = indices;
@@ -834,7 +1354,7 @@ SGL_DEVICE void register_topk_bf16_pf(
       if constexpr (!kIs2Pass) {
         if (idx >= length) goto LABEL_SCATTER_DONE;
       }
-      const uint32_t bin = extract_coarse_bin_pf<prefill_bf16::kHistBits>(local[v][e]);
+      const uint32_t bin = extract_coarse_bin_fp16_pf<prefill_bf16::kHistBits>(local[v][e]);
       if (bin > thr_bin) {
         topk_indices[atomicAdd(&smem->counter_gt, 1)] = idx;
       } else if (bin == thr_bin) {
@@ -868,7 +1388,7 @@ SGL_DEVICE void register_topk_bf16_pf(
       for (uint32_t e = 0; e < 4; ++e) {
         const uint32_t idx = (tx + v * prefill_bf16::kBlockSize) * 4 + e + prefill_bf16::kMax1PassLength;
         if (idx >= length) goto LABEL_SCATTER_DONE;
-        const uint32_t bin = extract_coarse_bin_pf<prefill_bf16::kHistBits>(local[v][e]);
+        const uint32_t bin = extract_coarse_bin_fp16_pf<prefill_bf16::kHistBits>(local[v][e]);
         if (bin > thr_bin) {
           topk_indices[atomicAdd(&smem->counter_gt, 1)] = idx;
         } else if (bin == thr_bin) {
@@ -942,19 +1462,9 @@ SGL_DEVICE void register_topk_bf16_pf(
       }
     }
   } else {
-    [[unlikely]];
-    for (auto i = warp_id; i < num_ties; i += prefill_bf16::kNumWarps) {
-      const auto target_tie = tie_buffer[i];
-      uint32_t local_rank = 0;
-      for (auto j = lane_id; j < num_ties; j += 32) {
-        const auto tie = tie_buffer[j];
-        if (is_greater(tie, target_tie)) local_rank++;
-      }
-      const auto rank = device::warp::reduce_sum(local_rank);
-      if (lane_id == 0 && rank < topk_remain) {
-        topk_indices[num_above + rank] = target_tie.idx;
-      }
-    }
+    resolve_tie_buffer_gt64_bf16_pf(
+        num_ties, num_above, topk_remain, tie_buffer, smem->histogram, smem->warp_sum, &smem->counter_eq,
+        topk_indices);
   }
 }
 
@@ -999,6 +1509,218 @@ SGL_DEVICE static void register_transform_bf16(
 // The caller is responsible for calling tie_handle_and_transform_bf16
 // afterwards.
 // ============================================================
+SGL_DEVICE static void stream_resolve_tie_overflow_bf16(
+    const __nv_bfloat16* __restrict__ scores_bf16,
+    const uint32_t base_offset,
+    const uint32_t length,
+    int32_t* __restrict__ s_topk_indices,
+    PrefillBF16Smem* smem) {
+  using namespace prefill_bf16;
+  const auto tx = threadIdx.x;
+  const auto lane_id = tx & 31u;
+  const auto warp_id = tx >> 5u;
+  const auto total = base_offset + length;
+  const auto num_iters = cdiv_pf(total, kSizePerStage);
+
+  auto issue_stage = [&](uint32_t s) {
+    if (s >= num_iters) return;
+    const uint32_t buf = s % kNumStages;
+    const uint32_t base = s * kSizePerStage;
+    const uint32_t local = tx * kElemPerStage;
+    const uint32_t global_base = base + local;
+    if (global_base + kElemPerStage <= total) {
+      __pipeline_memcpy_async(&smem->bf16_buffer[buf][local], scores_bf16 + global_base, kCpAsyncBytes);
+    } else if (global_base < total) {
+#pragma unroll
+      for (uint32_t e = 0; e < kElemPerStage; ++e) {
+        const uint32_t g = global_base + e;
+        smem->bf16_buffer[buf][local + e] = (g < total) ? scores_bf16[g] : __float2bfloat16(-FLT_MAX);
+      }
+    } else {
+#pragma unroll
+      for (uint32_t e = 0; e < kElemPerStage; ++e) {
+        smem->bf16_buffer[buf][local + e] = __float2bfloat16(-FLT_MAX);
+      }
+    }
+  };
+
+  // Sub-pass 0: exact 12-bit BF16 coarse histogram (key16 >> 4) so underflow/overflow FP16 bins resolve cleanly
+#pragma unroll
+  for (uint32_t i = 0; i < kHistItems; ++i) {
+    smem->histogram[tx * kHistItems + i] = 0u;
+  }
+  __syncthreads();
+#pragma unroll
+  for (uint32_t s = 0; s < kNumStages; ++s) {
+    issue_stage(s);
+    __pipeline_commit();
+  }
+  uint32_t z12_cnt = 0u;
+  for (uint32_t iter = 0; iter < num_iters; ++iter) {
+    __pipeline_wait_prior(kNumStages - 1);
+    __syncthreads();
+    const uint32_t buf = iter % kNumStages;
+    const uint32_t base = iter * kSizePerStage;
+#pragma unroll
+    for (uint32_t e = 0; e < kElemPerStage; ++e) {
+      const uint32_t local = tx * kElemPerStage + e;
+      const uint32_t w = base + local;
+      if (w >= total) break;
+      const uint32_t global_idx = w - base_offset;
+      if (global_idx >= length) continue;
+      const uint32_t b12 = static_cast<uint32_t>(bf16_to_order_key16_pf(smem->bf16_buffer[buf][local])) >> 4;
+      if (b12 == kBF16ZeroBin12) ++z12_cnt;
+      else atomicAdd(&smem->histogram[b12], 1u);
+    }
+    __syncthreads();
+    issue_stage(iter + kNumStages);
+    __pipeline_commit();
+  }
+  __pipeline_wait_prior(0);
+  z12_cnt = device::warp::reduce_sum(z12_cnt);
+  if (lane_id == 0u && z12_cnt > 0u) atomicAdd(&smem->histogram[kBF16ZeroBin12], z12_cnt);
+  __syncthreads();
+  find_threshold_bf16(length, smem);
+  const uint32_t thr_bin = smem->match.bin;
+  const uint32_t num_above = smem->match.above_count;
+
+  if (tx < 512u) {
+    smem->histogram[tx] = 0u;
+  }
+  __syncthreads();
+
+  // Sub-pass 1: 16-bin exact BF16 histogram inside thr_bin via cp.async
+#pragma unroll
+  for (uint32_t s = 0; s < kNumStages; ++s) {
+    issue_stage(s);
+    __pipeline_commit();
+  }
+  uint32_t sub0_cnt = 0u;
+  for (uint32_t iter = 0; iter < num_iters; ++iter) {
+    __pipeline_wait_prior(kNumStages - 1);
+    __syncthreads();
+    const uint32_t buf = iter % kNumStages;
+    const uint32_t base = iter * kSizePerStage;
+#pragma unroll
+    for (uint32_t e = 0; e < kElemPerStage; ++e) {
+      const uint32_t local = tx * kElemPerStage + e;
+      const uint32_t w = base + local;
+      if (w >= total) break;
+      const uint32_t global_idx = w - base_offset;
+      if (global_idx >= length) continue;
+      const uint32_t key16 = bf16_to_order_key16_pf(smem->bf16_buffer[buf][local]);
+      if ((key16 >> 4) == thr_bin) {
+        const uint32_t sub = key16 & 15u;
+        if (sub == 0u) {
+          ++sub0_cnt;
+        } else {
+          atomicAdd(&smem->histogram[lane_id * 16u + sub], 1u);
+        }
+      }
+    }
+    __syncthreads();
+    issue_stage(iter + kNumStages);
+    __pipeline_commit();
+  }
+  __pipeline_wait_prior(0);
+  sub0_cnt = device::warp::reduce_sum(sub0_cnt);
+  if (lane_id == 0u && sub0_cnt > 0u) {
+    atomicAdd(&smem->histogram[0], sub0_cnt);
+  }
+  __syncthreads();
+
+  if (tx < 16u) {
+    uint32_t s = 0u;
+#pragma unroll
+    for (uint32_t b = 0; b < 32u; ++b) {
+      s += smem->histogram[b * 16u + tx];
+    }
+    smem->warp_sum[tx] = s;
+  }
+  __syncthreads();
+
+  if (tx == 0u) {
+    uint32_t above = num_above;
+    for (int sub = 15; sub >= 0; --sub) {
+      const uint32_t cnt = smem->warp_sum[sub];
+      if (above < kTopK && above + cnt >= kTopK) {
+        smem->match = {
+            .bin = (thr_bin << 4) | static_cast<uint32_t>(sub),
+            .above_count = above,
+            .equal_count = cnt,
+        };
+        break;
+      }
+      above += cnt;
+    }
+    smem->counter_gt = 0u;
+    smem->counter_eq = 0u;
+  }
+  __syncthreads();
+
+  // Sub-pass 2: deterministic emit of > thr_key16 and first need_exact ties == thr_key16
+  const uint32_t thr_key16 = smem->match.bin;
+  const uint32_t above_exact = smem->match.above_count;
+  const uint32_t equal_exact = smem->match.equal_count;
+  const uint32_t need_exact = kTopK - above_exact;
+  const bool all_ties_fit = (equal_exact <= need_exact);
+  uint32_t eq_seen = 0u;
+
+#pragma unroll
+  for (uint32_t s = 0; s < kNumStages; ++s) {
+    issue_stage(s);
+    __pipeline_commit();
+  }
+  for (uint32_t iter = 0; iter < num_iters; ++iter) {
+    __pipeline_wait_prior(kNumStages - 1);
+    __syncthreads();
+    const uint32_t buf = iter % kNumStages;
+    const uint32_t base = iter * kSizePerStage;
+    uint32_t my_eq_cnt = 0u;
+    uint32_t eq_mask = 0u;
+#pragma unroll
+    for (uint32_t e = 0; e < kElemPerStage; ++e) {
+      const uint32_t local = tx * kElemPerStage + e;
+      const uint32_t w = base + local;
+      if (w >= total) break;
+      const uint32_t global_idx = w - base_offset;
+      if (global_idx >= length) continue;
+      const uint32_t key16 = bf16_to_order_key16_pf(smem->bf16_buffer[buf][local]);
+      if (key16 > thr_key16) {
+        s_topk_indices[atomicAdd(&smem->counter_gt, 1u)] = static_cast<int32_t>(global_idx);
+      } else if (key16 == thr_key16) {
+        if (all_ties_fit) {
+          const auto pos = atomicAdd(&smem->counter_eq, 1u);
+          if (above_exact + pos < kTopK) {
+            s_topk_indices[above_exact + pos] = static_cast<int32_t>(global_idx);
+          }
+        } else if (eq_seen < need_exact) {
+          ++my_eq_cnt;
+          eq_mask |= (1u << e);
+        }
+      }
+    }
+    if (!all_ties_fit && eq_seen < need_exact) {
+      uint32_t stage_eq_total = 0u;
+      uint32_t rank = eq_seen + block_exclusive_prefix_pf(my_eq_cnt, lane_id, warp_id, smem->warp_sum, stage_eq_total);
+#pragma unroll
+      for (uint32_t e = 0; e < kElemPerStage; ++e) {
+        if ((eq_mask & (1u << e)) && rank < need_exact) {
+          s_topk_indices[above_exact + rank] = static_cast<int32_t>(base + tx * kElemPerStage + e - base_offset);
+          ++rank;
+        }
+      }
+      eq_seen += stage_eq_total;
+    } else {
+      __syncthreads();
+    }
+    issue_stage(iter + kNumStages);
+    __pipeline_commit();
+  }
+  __pipeline_wait_prior(0);
+  __syncthreads();
+}
+
 SGL_DEVICE static bool streaming_topk_bf16(
     const __nv_bfloat16* __restrict__ scores_bf16,
     const uint32_t base_offset,
@@ -1025,13 +1747,16 @@ SGL_DEVICE static bool streaming_topk_bf16(
   }
 
   // Phase A: build histogram via streaming cp.async pipeline.
-  stream_pass_bf16<false>(scores_bf16, base_offset, length, /*thr_bin=*/0u, /*topk=*/nullptr, smem);
+  if (stream_pass_bf16<false>(scores_bf16, base_offset, length, /*thr_bin=*/0u, /*topk=*/nullptr, smem)) {
+    device::legacy_radix_topk::select<kBlockSize, kTopK, 8192>(
+        scores_bf16 + base_offset, s_topk_indices, 0, static_cast<int>(length), kTopK);
+    return false;
+  }
 
   // Phase B: locate threshold bin.
   find_threshold_bf16(length, smem);
   if (smem->match.equal_count > kMaxTies) {
-    device::legacy_radix_topk::select<kBlockSize, kTopK, 8192>(
-        scores_bf16 + base_offset, s_topk_indices, 0, static_cast<int>(length), kTopK);
+    stream_resolve_tie_overflow_bf16(scores_bf16, base_offset, length, s_topk_indices, smem);
     return false;
   }
 
@@ -1069,7 +1794,8 @@ __global__ __launch_bounds__(prefill_bf16::kBlockSize, 1) void topk_prefill_bf16
   const auto length = row_end > row_start ? static_cast<uint32_t>(row_end - row_start) : 0u;
 
   const auto scores_ptr = params.scores + static_cast<int64_t>(row_id) * params.score_stride + row_start;
-  const auto page_ptr = params.page_table + static_cast<int64_t>(row_id) * params.page_table_stride;
+  const auto page_row = params.req_idx == nullptr ? static_cast<int64_t>(row_id) : static_cast<int64_t>(params.req_idx[row_id]);
+  const auto page_ptr = params.page_table + page_row * params.page_table_stride;
   auto page_indices_ptr = params.page_indices + static_cast<int64_t>(row_id) * kTopK;
   auto raw_indices_ptr =
       params.raw_indices == nullptr ? nullptr : params.raw_indices + static_cast<int64_t>(row_id) * kTopK;
@@ -1155,7 +1881,8 @@ __global__ __launch_bounds__(prefill_bf16::kBlockSize, 1) void topk_prefill_bf16
   const auto length = row_end > row_start ? static_cast<uint32_t>(row_end - row_start) : 0u;
 
   const auto scores_raw = params.scores + static_cast<int64_t>(row_id) * params.score_stride + row_start;
-  const auto page_ptr = params.page_table + static_cast<int64_t>(row_id) * params.page_table_stride;
+  const auto page_row = params.req_idx == nullptr ? static_cast<int64_t>(row_id) : static_cast<int64_t>(params.req_idx[row_id]);
+  const auto page_ptr = params.page_table + page_row * params.page_table_stride;
   auto page_indices_ptr = params.page_indices + static_cast<int64_t>(row_id) * kTopK;
   auto raw_indices_ptr =
       params.raw_indices == nullptr ? nullptr : params.raw_indices + static_cast<int64_t>(row_id) * kTopK;
@@ -1195,10 +1922,11 @@ struct TopKPrefillBF16Kernel {
       const tvm::ffi::TensorView scores,        // [batch, max_len] bf16
       const tvm::ffi::TensorView row_starts,    // [batch] int32
       const tvm::ffi::TensorView row_ends,      // [batch] int32
-      const tvm::ffi::TensorView page_table,    // [batch, num_pages] int32
+      const tvm::ffi::TensorView page_table,    // [batch or num_reqs, num_pages] int32
       const tvm::ffi::TensorView page_indices,  // [batch, kTopK] int32
       const uint32_t page_size,
-      const tvm::ffi::Optional<tvm::ffi::TensorView> raw_indices) {
+      const tvm::ffi::Optional<tvm::ffi::TensorView> raw_indices,
+      const tvm::ffi::Optional<tvm::ffi::TensorView> req_idx = tvm::ffi::Optional<tvm::ffi::TensorView>()) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
     auto S = SymbolicSize{"score_stride"};
@@ -1209,8 +1937,17 @@ struct TopKPrefillBF16Kernel {
     TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_starts);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_ends);
-    TensorMatcher({B, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
     TensorMatcher({B, prefill_bf16::kTopK}).with_dtype<int32_t>().with_device(device_).verify(page_indices);
+
+    const int32_t* req_idx_ptr = nullptr;
+    if (req_idx.has_value()) {
+      auto R = SymbolicSize{"num_reqs"};
+      TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(req_idx.value());
+      TensorMatcher({R, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
+      req_idx_ptr = static_cast<const int32_t*>(req_idx.value().data_ptr());
+    } else {
+      TensorMatcher({B, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
+    }
 
     int32_t* raw_indices_ptr = nullptr;
     if (raw_indices.has_value()) {
@@ -1227,6 +1964,7 @@ struct TopKPrefillBF16Kernel {
         .row_starts = static_cast<int32_t*>(row_starts.data_ptr()),
         .row_ends = static_cast<int32_t*>(row_ends.data_ptr()),
         .page_table = static_cast<int32_t*>(page_table.data_ptr()),
+        .req_idx = req_idx_ptr,
         .page_indices = static_cast<int32_t*>(page_indices.data_ptr()),
         .raw_indices = raw_indices_ptr,
         .score_stride = S.unwrap(),

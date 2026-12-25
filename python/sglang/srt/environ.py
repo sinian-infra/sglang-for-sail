@@ -2818,6 +2818,9 @@ class Envs:
     # -11.7% 64K prefill TTFT); small-M decode-only workloads may see higher
     # TPOT than BF16.
     SGLANG_SAIL_KIMI_DENSE_W8A8 = EnvBool(False)
+    # Use native SAIL BF16 DeepSelect for RAGGED DSA top-k (avoids BF16->FP32
+    # cast and ~5.8x faster than fast_topk_transform_ragged_fused).
+    SGLANG_SAIL_DSA_RAGGED_BF16_TOPK = EnvBool(True)
     # Overlap replicated shared_experts with DeepEP dispatch/combine windows on SAIL.
     SGLANG_SAIL_K3_DEEPEP_SHARED_OVERLAP = EnvBool(True)
     # Enable concurrent side-stream shared_experts SBO during SAIL prefill.

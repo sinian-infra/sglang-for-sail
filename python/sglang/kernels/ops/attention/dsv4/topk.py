@@ -138,9 +138,15 @@ def _jit_topk_prefill_module(topk: int):
 
 
 @cache_once
-def _jit_topk_prefill_bf16_module(topk: int):
-    module_args = [make_name("topk_prefill_bf16"), str(topk)]
+def _jit_topk_prefill_bf16_module(topk: int, wide_1pass: bool = False):
+    module_args = [make_name("topk_prefill_bf16_v2"), str(topk)]
     extra_cuda_cflags = [f"-DSGL_TOPK={topk}"]
+    if wide_1pass:
+        # PPU 890P provides 131K 32-bit VREGs/SM and 256 KB SMEM/SM, allowing
+        # 2-pass register+SMEM selection up to 64K instead of 3-pass GMEM streaming,
+        # while <=32K retains kMax1PassLength=16384 for 2 CTAs/SM occupancy.
+        module_args.append("p1_32k")
+        extra_cuda_cflags.append("-DSGL_TOPK_MAX_1PASS=32768")
     if envs.SGLANG_DSA_TOPK_NO_SIMT.get() and is_sail():
         # Keep this build separate from the default JIT module.
         module_args.append("nosimt")
@@ -621,12 +627,19 @@ def top_k_per_row_prefill_bf16(
     out_page_indices: torch.Tensor,
     page_size: int,
     out_raw_indices: Optional[torch.Tensor] = None,
+    req_idx: Optional[torch.Tensor] = None,
 ) -> None:
     """Top-K per row for prefill with bf16 scores input.
 
     Uses streaming cp.async pipeline for long sequences (>16K).
     """
-    module = _jit_topk_prefill_bf16_module(out_page_indices.shape[1])
+    wide_1pass = (
+        is_sail()
+        and 32768 < scores.shape[1] <= 65536
+        and torch.cuda.is_available()
+        and torch.cuda.get_device_capability() == (8, 9)
+    )
+    module = _jit_topk_prefill_bf16_module(out_page_indices.shape[1], wide_1pass)
     module.top_k_per_row_prefill_bf16(
         scores,
         row_starts,
@@ -635,6 +648,7 @@ def top_k_per_row_prefill_bf16(
         out_page_indices,
         page_size,
         out_raw_indices,
+        req_idx,
     )
 
 

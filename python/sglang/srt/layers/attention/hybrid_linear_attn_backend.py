@@ -282,6 +282,8 @@ class MambaAttnBackendBase(AttentionBackend):
             ]
             has_mamba_track_mask = bool(rows)
             track_mask_indices = self._track_indices_to_device(rows) if rows else None
+        elif not get_exec().mamba.enable_mamba_extra_buffer:
+            has_mamba_track_mask = False
         else:
             has_mamba_track_mask = bool(
                 forward_batch.mamba_track_mask is not None

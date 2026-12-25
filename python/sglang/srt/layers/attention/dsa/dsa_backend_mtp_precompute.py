@@ -58,6 +58,8 @@ class PrecomputedMetadata:
 def compute_cu_seqlens(seqlens: torch.Tensor) -> torch.Tensor:
     """Compute cumulative sequence lengths with padding."""
     assert seqlens.dtype == torch.int32
+    if seqlens.numel() <= 1:
+        return torch.nn.functional.pad(seqlens, (1, 0))
     return torch.nn.functional.pad(
         torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0)
     )

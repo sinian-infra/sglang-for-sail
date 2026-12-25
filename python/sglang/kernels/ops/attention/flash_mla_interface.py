@@ -214,10 +214,12 @@ def flash_mla_sparse_fwd(
     topk_length: Optional[torch.Tensor] = None,
     *,
     use_legacy: bool = True,
+    q_pe: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Sparse prefill over a bf16 ``kv``: (output, max_logits, lse). The legacy
     kernel's statistics are base 2, as sgl-kernel returned them; the current
     kernel's are natural-log."""
+    extra = {"q_pe": q_pe} if q_pe is not None else {}
     return flash_mla.flash_mla_sparse_fwd(
         q,
         kv,
@@ -228,6 +230,7 @@ def flash_mla_sparse_fwd(
         topk_length,
         use_legacy=use_legacy,
         return_log2_lse=True if use_legacy else None,
+        **extra,
     )
 
 

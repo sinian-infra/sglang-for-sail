@@ -125,11 +125,9 @@ class DSATopKBackend(Enum):
     ) -> torch.Tensor:
         """PAGED topk via dsv4's bf16 per-row prefill kernel.
 
-        Expands NSA per-request page table to dsv4's per-query layout and
-        performs topk-select plus page-table gather in a single kernel.
-
-        NOTE(perf): expanding to per-query [B, P] costs B*P*4 bytes extra.
-        Gated behind SGLANG_DSA_USE_DSV4_BF16_TOPK (default on).
+        Avoids materializing a [num_q, max_kv] per-query page-table copy:
+        single-request chunks use a zero-copy stride-0 view, and multi-request
+        chunks pass compact int32 ``req_idx`` directly to the kernel.
         """
         from sglang.kernels.ops.attention.dsv4 import top_k_per_row_prefill_bf16
 
@@ -137,44 +135,56 @@ class DSATopKBackend(Enum):
         assert logits.dtype == torch.bfloat16
         device = logits.device
         num_q = logits.shape[0]
-        page_indices = logits.new_full((num_q, topk), -1, dtype=torch.int32)
-        if num_q == 0 or page_table_size_1.shape[0] == 0:
-            return page_indices
+        num_reqs = page_table_size_1.shape[0]
+        if num_q == 0 or num_reqs == 0:
+            return logits.new_full((num_q, topk), -1, dtype=torch.int32)
 
-        # row_starts / row_ends (per query). NSA passes ks as row_starts; the dsv4
-        # kernel needs an explicit row_ends = row_starts + length.
+        # Kernel writes all topk slots per query (padding short rows with -1).
+        page_indices = torch.empty((num_q, topk), dtype=torch.int32, device=device)
+
         row_starts = (
             torch.zeros(num_q, dtype=torch.int32, device=device)
             if ks is None
-            else ks.to(torch.int32)
+            else (ks if ks.dtype == torch.int32 else ks.to(torch.int32))
         )
-        row_ends = row_starts + seq_lens_topk.to(torch.int32)
-
-        # Expand the per-request page table to per-query rows. Each query block bid
-        # belongs to request r where cu_seqlens_q_topk[r] <= bid < cu_seqlens_q_topk[r+1],
-        # mirroring topk_transform_prefill_kernel's cu_seqlens_q scan.
-        q_ids = torch.arange(num_q, device=device)
-        req_idx = torch.searchsorted(
-            cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
+        seq_lens_i32 = (
+            seq_lens_topk
+            if seq_lens_topk.dtype == torch.int32
+            else seq_lens_topk.to(torch.int32)
         )
-        valid_req = req_idx < page_table_size_1.shape[0]
-        req_idx = req_idx.clamp_max(page_table_size_1.shape[0] - 1)
-        row_ends = torch.where(valid_req, row_ends, row_starts)
-        page_table_per_query = page_table_size_1.index_select(
-            0, req_idx.to(torch.long)
-        ).contiguous()
+        row_ends = row_starts + seq_lens_i32
+        if num_reqs == 1:
+            req_idx = None
+            if cu_seqlens_q_topk.numel() >= 2 and num_q > 1:
+                q_ids = torch.arange(
+                    num_q, dtype=cu_seqlens_q_topk.dtype, device=device
+                )
+                row_ends = torch.where(
+                    q_ids < cu_seqlens_q_topk[1], row_ends, row_starts
+                )
+        else:
+            q_ids = torch.arange(num_q, dtype=cu_seqlens_q_topk.dtype, device=device)
+            req_idx = torch.searchsorted(
+                cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
+            )
+            valid_req = req_idx < num_reqs
+            req_idx = req_idx.clamp_max(num_reqs - 1).to(torch.int32)
+            row_ends = torch.where(valid_req, row_ends, row_starts)
 
-        # Use new_full(-1) so unfilled slots are safe when logits has fewer positions than topk.
-        # page_size = 1 (NSA PAGED uses page_table_1); page_bits = 0 so the dsv4
-        # built-in transform reduces to a plain gather, matching the fused kernel.
+        page_table_arg = (
+            page_table_size_1.expand(num_q, -1)
+            if req_idx is None
+            else page_table_size_1
+        )
         top_k_per_row_prefill_bf16(
             logits,
             row_starts,
             row_ends,
-            page_table_per_query,
+            page_table_arg,
             page_indices,
             1,
             None,
+            req_idx,
         )
         return page_indices
 
@@ -351,6 +361,26 @@ class DSATopKBackend(Enum):
                     raise RuntimeError(
                         "RAGGED topk_transform requires topk_indices_offset; "
                         "expected extend-without-speculative metadata."
+                    )
+                # On SAIL PPU, native BF16 DeepSelect avoids the BF16->FP32 score
+                # cast and runs ~5.8x faster than fast_topk_transform_ragged_fused
+                # for both standard extend and prefill-CP sharded extend.
+                if (
+                    is_sail()
+                    and logits.dtype == torch.bfloat16
+                    and 0 < topk <= 2048
+                    and lengths.shape[0]
+                    == logits.shape[0]
+                    == topk_indices_offset.shape[0]
+                    and envs.SGLANG_SAIL_DSA_RAGGED_BF16_TOPK.get()
+                ):
+                    return _topk_transform_v2_ragged(
+                        logits,
+                        lengths,
+                        topk,
+                        topk_indices_offset,
+                        row_starts,
+                        attn_metadata=attn_metadata,
                     )
                 # fast_topk_transform_ragged_fused requires fp32 scores. An fp8 KV
                 # store makes the indexer emit bf16 logits (it previously saw fp32

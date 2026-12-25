@@ -2835,7 +2835,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             raw_topk_result = metadata.topk_transform(
                 logits,
                 self.index_topk,
-                ks=score_ks,
+                ks=None if compressed_logits else score_ks,
                 ke_offset=ke - ks if compressed_logits else None,
             )
             topk_result[:q_offset] = raw_topk_result
@@ -2956,7 +2956,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             raw_topk_chunk = metadata.topk_transform(
                 logits_chunk,
                 self.index_topk,
-                ks=score_ks[start:end],
+                ks=None if compressed_logits else score_ks[start:end],
                 cu_seqlens_q=cu_seqlens_q_chunk,
                 ke_offset=(ke - ks)[start:end] if compressed_logits else lengths_chunk,
                 batch_idx_list=batch_idx_chunk,
