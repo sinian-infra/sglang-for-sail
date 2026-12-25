@@ -288,6 +288,44 @@ def _ppu_decode_router_gemm_nt_bf16(
 #              (see _is_k_major_bf16_dense), behaviour is acblas
 #   error    - the kernel raised and we fell back; this is a DEFECT signal and
 #              must be 0 in a validation run
+def _ppu_sm89_bf16_prefill_dense_matches(
+    x: torch.Tensor, weight: torch.Tensor, bias
+) -> bool:
+    """SM89 PPU prefill shapes where DeepGEMM BF16 beats acblas.
+
+    Keeps small-M decode and small-K/small-N shapes on acblas; can be disabled
+    explicitly with SGLANG_SAIL_DEEPGEMM_DENSE_BF16=0.
+    """
+    if not (
+        _is_ppu
+        and _PPU_BF16_DENSE_DEVICE_SM == 89
+        and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+        and get_bf16_gemm_backend().is_auto()
+        and not is_batch_invariant_mode_enabled()
+        and not torch.compiler.is_compiling()
+    ):
+        return False
+    if (
+        envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.is_set()
+        and not envs.SGLANG_SAIL_DEEPGEMM_DENSE_BF16.get()
+    ):
+        return False
+    if not _is_k_major_bf16_dense(x, weight, bias):
+        return False
+    m = x.numel() // x.shape[-1]
+    n, k = weight.shape
+    if m < 512 or k < 512:
+        return False
+    # Large-M skinny-N projections (e.g. KDA [f_a|b] N=144, K=7168) are ~1.9x faster on DeepGEMM.
+    if n < 1536:
+        return m >= 2048 and k >= 2048
+    # Large-M with K<=1536 and wide N>=4096 (e.g. KDA o_proj 8192x7168x1536) and
+    # very wide N>=16384 with K<=1536 (e.g. MLA q_b_proj 1024x18432x1536) are slightly faster on acblas.
+    if k <= 1536 and ((m >= 4096 and n >= 4096) or n >= 16384):
+        return False
+    return True
+
+
 def _ppu_bf16_dense_stats():
     return get_buffer(
         "sail_bf16_dense_stats", lambda: {"hit": 0, "fallback": 0, "error": 0}
@@ -295,19 +333,31 @@ def _ppu_bf16_dense_stats():
 
 
 def _ppu_bf16_dense_linear(
-    x: torch.Tensor, weight: torch.Tensor, *, decode_only: bool = False
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    decode_only: bool = False,
+    output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     # `bias` is deliberately not accepted: the gate only routes bias-free
     # layers so the GEMM result is the final result.
     x_shapes = x.shape
     m = x.numel() // x_shapes[-1]
     if m == 0:
-        return torch.empty(
-            (*x_shapes[:-1], weight.shape[0]),
-            dtype=torch.bfloat16,
-            device=x.device,
+        return (
+            output
+            if output is not None
+            else torch.empty(
+                (*x_shapes[:-1], weight.shape[0]),
+                dtype=torch.bfloat16,
+                device=x.device,
+            )
         )
-    out = torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+    out = (
+        output
+        if output is not None
+        else torch.empty((m, weight.shape[0]), dtype=torch.bfloat16, device=x.device)
+    )
     try:
         if decode_only:
             _ppu_decode_router_gemm_nt_bf16(x.view(-1, x_shapes[-1]), weight, out)
@@ -325,19 +375,13 @@ def _ppu_bf16_dense_linear(
                 weight.shape[1],
                 exc,
             )
-        # Release every strong reference to the routed (M, N) buffer before the
-        # fallback allocates its own, otherwise a large prefill needs two output
-        # buffers at once and can OOM where plain F.linear would have fitted.
-        # Three things can hold it: this local, the callee frame kept alive by
-        # the exception traceback (its output argument is the same buffer), and
-        # a chained exception's cause/context. The diagnostic text is already in
-        # the log line above, so dropping the traceback loses nothing. Rebinding
-        # to None rather than `del` keeps the following success-path reference
-        # analysable.
         out = None
         exc.with_traceback(None)
         exc.__cause__ = None
         exc.__context__ = None
+        if output is not None:
+            torch.mm(x.view(-1, x_shapes[-1]), weight.t(), out=output)
+            return output
         return F.linear(x, weight)
     _ppu_bf16_dense_stats()["hit"] += 1
     # SAIL-DG-BF16-HIT is the kernel-hit evidence marker used by the 810E
@@ -353,7 +397,7 @@ def _ppu_bf16_dense_linear(
             weight.shape[0],
             weight.shape[1],
         )
-    return out.view(*x_shapes[:-1], -1)
+    return output if output is not None else out.view(*x_shapes[:-1], -1)
 
 
 class Bf16GemmBackend(Enum):
@@ -1265,6 +1309,8 @@ class UnquantizedLinearMethod(LinearMethodBase):
             if _is_k_major_bf16_dense(x, layer.weight, bias):
                 return _ppu_bf16_dense_linear(x, layer.weight, decode_only=layer_opt_in)
             _ppu_bf16_dense_stats()["fallback"] += 1
+        elif _ppu_sm89_bf16_prefill_dense_matches(x, layer.weight, bias):
+            return _ppu_bf16_dense_linear(x, layer.weight, decode_only=False)
 
         if bias is not None:
             # RowParallelLinear holds its bias on TP rank 0 only, and FlashInfer
@@ -1352,6 +1398,18 @@ class UnquantizedLinearMethod(LinearMethodBase):
             )
         if _use_aiter and bias is None and a16w16_into(x, layer.weight, output):
             return output
+        if (
+            output.dtype == torch.bfloat16
+            and output.is_contiguous()
+            and (
+                (
+                    _ppu_bf16_dense_enabled()
+                    and _is_k_major_bf16_dense(x, layer.weight, bias)
+                )
+                or _ppu_sm89_bf16_prefill_dense_matches(x, layer.weight, bias)
+            )
+        ):
+            return _ppu_bf16_dense_linear(x, layer.weight, output=output)
         torch.mm(x, layer.weight.t(), out=output)
         if bias is not None:
             output.add_(bias)

@@ -66,6 +66,19 @@ TOPK = 16
 # with the dual-stream overlap.
 MERGED_FRONT_MAX_TOKENS = 1024
 
+
+def _is_sail_device() -> bool:
+    try:
+        from sglang.srt.utils import is_sail
+
+        return is_sail()
+    except Exception:
+        return False
+
+
+def _merged_front_max_tokens() -> int:
+    return MERGED_FRONT_MAX_TOKENS
+
 _CONFIG_DIR = os.path.join(os.path.dirname(__file__), "configs", "moe_front")
 
 # Kernel tunables, per token bucket, from the JSON table.
@@ -125,19 +138,27 @@ def get_front_strategy(num_tokens: int, device) -> str:
     table = _table("strategy", _device_name(device))
     if table is not None and num_tokens in table:
         return str(table[num_tokens])
-    return "merged_fp32" if num_tokens <= MERGED_FRONT_MAX_TOKENS else "unfused"
+    return "merged_fp32" if num_tokens <= _merged_front_max_tokens() else "unfused"
 
 
 @cache_once
 def _jit_module() -> Module:
+    from sglang.srt.utils import is_hip
+
     args = make_cpp_args(is_arch_support_pdl())
+    wrappers = [("front_epilogue", f"FusedFrontEpilogueKernel<{args}>::run")]
+    if not is_hip():
+        wrappers.append(
+            (
+                "front_epilogue_fp8_pre_dispatch",
+                f"FusedFrontFp8PreDispatchKernel<{args}>::run",
+            )
+        )
     return load_jit(
         "moe_front",
         *args,
         cuda_files=["moe/route_radix.cuh"],
-        cuda_wrappers=[
-            ("front_epilogue", f"FusedFrontEpilogueKernel<{args}>::run"),
-        ],
+        cuda_wrappers=wrappers,
         # No fast-math: scoring and expert-id selection must stay comparable to
         # route_radix / the Triton router under ties and NaN.
         extra_cuda_cflags=["-O3"],
@@ -182,7 +203,7 @@ def fused_front_covered(
         and merged_weight.shape[0] == NUM_EXPERTS + latent
         and merged_weight.shape[1] == hidden_states.shape[1]
         and latent % 4 == 0
-        and 0 < hidden_states.shape[0] <= MERGED_FRONT_MAX_TOKENS
+        and 0 < hidden_states.shape[0] <= _merged_front_max_tokens()
         and hidden_states.stride(1) == 1
         and merged_weight.stride(1) == 1
     )
@@ -212,7 +233,23 @@ def fused_front(
     # fp32 out keeps routing exact; the extra output traffic versus bf16 is
     # M x (896 + latent) x 2 bytes, negligible against the 64 MB weight read at
     # the sizes this path serves.
-    merged = torch.mm(hidden_states, merged_weight.t(), out_dtype=torch.float32)
+    if (
+        _is_sail_device()
+        and hidden_states.dtype == torch.bfloat16
+        and merged_weight.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and merged_weight.is_contiguous()
+        and merged_weight.shape[0] % 2 == 0
+        and merged_weight.shape[1] % 16 == 0
+    ):
+        import deep_gemm
+
+        merged = torch.empty(
+            (M, merged_weight.shape[0]), dtype=torch.float32, device=device
+        )
+        deep_gemm.gemm_bf16_bf16_fp32_nt(hidden_states, merged_weight, merged)
+    else:
+        merged = torch.mm(hidden_states, merged_weight.t(), out_dtype=torch.float32)
 
     weights = torch.empty((M, topk), dtype=torch.float32, device=device)
     ids = torch.empty((M, topk), dtype=torch.int32, device=device)
@@ -233,3 +270,52 @@ def fused_front(
         bool(config["cast_first"]),
     )
     return weights, ids, routed
+
+
+def fused_front_fp8_pre_dispatch(
+    hidden_states: torch.Tensor,
+    merged_weight: torch.Tensor,
+    correction_bias: torch.Tensor,
+    buf_x: torch.Tensor,
+    buf_x_sf: torch.Tensor,
+    buf_topk_idx: torch.Tensor,
+    buf_topk_weights: torch.Tensor,
+    latent: int,
+    topk: int = TOPK,
+    renormalize: bool = True,
+    routed_scaling_factor: float = 1.0,
+    apply_routed_scaling_factor_on_output: bool = False,
+) -> None:
+    """Merged front GEMM + fused FP32 top-k routing + channel-wise FP8 MegaMoE staging."""
+    M = hidden_states.shape[0]
+    device = hidden_states.device
+    if (
+        _is_sail_device()
+        and hidden_states.dtype == torch.bfloat16
+        and merged_weight.dtype == torch.bfloat16
+        and hidden_states.is_contiguous()
+        and merged_weight.is_contiguous()
+        and merged_weight.shape[0] % 2 == 0
+        and merged_weight.shape[1] % 16 == 0
+    ):
+        import deep_gemm
+
+        merged = torch.empty(
+            (M, merged_weight.shape[0]), dtype=torch.float32, device=device
+        )
+        deep_gemm.gemm_bf16_bf16_fp32_nt(hidden_states, merged_weight, merged)
+    else:
+        merged = torch.mm(hidden_states, merged_weight.t(), out_dtype=torch.float32)
+
+    _jit_module().front_epilogue_fp8_pre_dispatch(
+        merged,
+        correction_bias,
+        buf_x,
+        buf_x_sf,
+        buf_topk_idx,
+        buf_topk_weights,
+        topk,
+        float(routed_scaling_factor if routed_scaling_factor is not None else 1.0),
+        bool(renormalize),
+        bool(apply_routed_scaling_factor_on_output),
+    )

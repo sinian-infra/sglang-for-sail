@@ -540,6 +540,28 @@ class Mxfp4LinearMethod(LinearMethodBase):
         return out.to(x.dtype)
 
 
+@lru_cache(maxsize=1)
+def _sail_deepgemm_has_sm89_w4a8_megamoe() -> bool:
+    if not deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM:
+        return False
+    try:
+        import deep_gemm
+
+        if not hasattr(deep_gemm, "transform_weights_for_w4a8_mega_moe"):
+            return False
+        dg_dir = os.path.dirname(os.path.abspath(deep_gemm.__file__))
+        hdr = os.path.join(
+            dg_dir, "include", "deep_gemm", "layout", "ppu0015_routed_moe.cuh"
+        )
+        if not os.path.isfile(hdr):
+            return False
+        with open(hdr, "r", encoding="utf-8", errors="ignore") as fp:
+            text = fp.read()
+        return "l2_work_counter" in text and "groups >= 64" in text
+    except Exception:
+        return False
+
+
 class Mxfp4MoEMethod(FusedMoEMethodBase):
     def __init__(
         self,
@@ -571,11 +593,18 @@ class Mxfp4MoEMethod(FusedMoEMethodBase):
             self.use_deepgemm_mxfp4_w4a16_valu = False
             self.use_deepgemm_mxfp4_w4a16_mma = False
             self.use_deepgemm_mxfp4_w4a8 = False
-            w4a8_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
             w4a16_enabled = (
                 envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16.get()
                 or envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A16_MMA.get()
             )
+            if envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.is_set():
+                w4a8_enabled = envs.SGLANG_SAIL_DEEPGEMM_MXFP4_W4A8.get()
+            else:
+                w4a8_enabled = (
+                    not w4a16_enabled
+                    and get_device_sm() >= 89
+                    and _sail_deepgemm_has_sm89_w4a8_megamoe()
+                )
             if w4a8_enabled and w4a16_enabled:
                 raise ValueError("PPU MegaMoE W4A8 and W4A16 are mutually exclusive.")
             self._mega_moe_mma_type = "mxf4xmxf4"

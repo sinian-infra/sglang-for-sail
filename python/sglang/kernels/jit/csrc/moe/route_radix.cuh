@@ -562,13 +562,29 @@ __global__ __launch_bounds__(kBlockSize)  //
     const fp32_t* src = params.logits + (long long)m * params.logits_stride + T::kNumExperts;
     bf16_t* dst = params.routed_out + (long long)m * params.routed_stride;
     for (int i = (int)tx * kCastVec; i < params.latent; i += (int)kBlockSize * kCastVec) {
-      AlignedVector<fp32x2_t, kCastVec / 2> v;
-      v.load(src, i / kCastVec);
       AlignedVector<bf16_t, kCastVec> o;
+      if constexpr (kCastVec == 8) {
+        // Two 16-byte loads avoid 32-byte AlignedVector<float2, 4> which is
+        // unavailable on SM80/SM89/SAIL toolchains while preserving full BW.
+        AlignedVector<fp32x2_t, 2> v0, v1;
+        v0.load(src, (i / 4) + 0);
+        v1.load(src, (i / 4) + 1);
+        o[0] = cast<bf16_t>(v0[0].x);
+        o[1] = cast<bf16_t>(v0[0].y);
+        o[2] = cast<bf16_t>(v0[1].x);
+        o[3] = cast<bf16_t>(v0[1].y);
+        o[4] = cast<bf16_t>(v1[0].x);
+        o[5] = cast<bf16_t>(v1[0].y);
+        o[6] = cast<bf16_t>(v1[1].x);
+        o[7] = cast<bf16_t>(v1[1].y);
+      } else {
+        AlignedVector<fp32x2_t, kCastVec / 2> v;
+        v.load(src, i / kCastVec);
 #pragma unroll
-      for (uint32_t j = 0; j < kCastVec / 2; ++j) {
-        o[2 * j + 0] = cast<bf16_t>(v[j].x);
-        o[2 * j + 1] = cast<bf16_t>(v[j].y);
+        for (uint32_t j = 0; j < kCastVec / 2; ++j) {
+          o[2 * j + 0] = cast<bf16_t>(v[j].x);
+          o[2 * j + 1] = cast<bf16_t>(v[j].y);
+        }
       }
       o.store(dst, i / kCastVec);
     }
@@ -744,5 +760,345 @@ struct FusedFrontEpilogueKernel {
 #undef SGL_FRONT_LAUNCH
   }
 };
+
+#ifndef USE_ROCM
+struct MoEFrontFp8PreDispatchParams {
+  const fp32_t* __restrict__ bias;          // [E] fp32
+  const fp32_t* __restrict__ logits;        // [M, E + latent] fp32
+  fp8_e4m3_t* __restrict__ staged_tokens;   // [capacity, latent] fp8_e4m3fn
+  fp32_t* __restrict__ staged_scales;       // [capacity, 1] fp32
+  int64_t* __restrict__ staged_topk_idx;    // [capacity, topk] int64
+  fp32_t* __restrict__ staged_topk_weights; // [capacity, topk] fp32
+  int M;
+  int capacity;
+  int logits_stride;
+  int latent;
+  float routed_scaling_factor;
+  int renormalize;
+  int apply_scale;
+};
+
+// Fuses FusedFrontEpilogueKernel + channel-wise FP8 MegaMoE pre-dispatch into a
+// single launch: routes top-16 in FP32 directly into staged_topk_idx/weights,
+// rounds the FP32 latent slice through BF16 in registers (matching the unfused
+// BF16 intermediate bit-for-bit), and writes per-row absmax/448 E4M3 activations
+// + scales directly into the MegaMoE symmetric buffer.
+template <bool kUsePDL>
+__global__ __launch_bounds__(224) void fused_front_fp8_pre_dispatch_kernel(
+    const __grid_constant__ MoEFrontFp8PreDispatchParams params) {
+  using namespace device;
+  using T = MoEFrontTrait<224>;
+  constexpr uint32_t kBlockSize = 224;
+  constexpr uint32_t kNumWarps = kBlockSize / 32;  // 7
+  constexpr uint32_t kMaxChunks = 4;               // up to 4 * 224 * 8 = 7168 latent
+
+  const uint32_t bx = blockIdx.x;
+  const uint32_t tx = threadIdx.x;
+
+  if (bx >= static_cast<uint32_t>(params.M)) {
+    const uint32_t first_tail = static_cast<uint32_t>(params.M);
+    const uint32_t start = first_tail * T::kTopK + (bx - first_tail) * kBlockSize + tx;
+    const uint32_t stride = (gridDim.x - first_tail) * kBlockSize;
+    const uint32_t limit = static_cast<uint32_t>(params.capacity) * T::kTopK;
+    for (uint32_t slot = start; slot < limit; slot += stride) {
+      params.staged_topk_idx[slot] = -1;
+      params.staged_topk_weights[slot] = 0.0f;
+    }
+    return;
+  }
+
+  __shared__ typename T::Smem smem;
+  __shared__ fp32_t smem_warp_max[8];
+  __shared__ fp32_t smem_scale;
+
+  const int m = static_cast<int>(bx);
+  const uint32_t warp_id = tx / 32;
+  const uint32_t lane_id = tx % 32;
+
+  PDLWaitPrimary<kUsePDL>();
+
+  // 1. Exact FP32 radix top-k routing directly into MegaMoE staging buffers.
+  {
+    constexpr uint32_t kVecSize = T::kVecSize;
+    constexpr uint32_t kRadixLanes = T::kRadixSize / 2;
+    enum { BAR_SUM = 1 };
+
+    uint32_t keys[kVecSize];
+    float act[kVecSize];
+    {
+      AlignedVector<fp32x2_t, kVecSize / 2> bias_vec;
+      bias_vec.load(params.bias, tx);
+      AlignedVector<fp32x2_t, kVecSize / 2> lv;
+      lv.load(params.logits + static_cast<long long>(m) * params.logits_stride, tx);
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize / 2; ++i) {
+        const float sx = activation::sigmoid(lv[i].x);
+        const float sy = activation::sigmoid(lv[i].y);
+        act[2 * i + 0] = sx;
+        act[2 * i + 1] = sy;
+        keys[2 * i + 0] = moe::radix::biased_to_key(moe::radix::nan_floor(sx + bias_vec[i].x));
+        keys[2 * i + 1] = moe::radix::biased_to_key(moe::radix::nan_floor(sy + bias_vec[i].y));
+      }
+    }
+
+    bool active[kVecSize];
+#pragma unroll
+    for (uint32_t i = 0; i < kVecSize; ++i) {
+      active[i] = true;
+    }
+
+    uint32_t total_active = T::kNumExperts;
+    uint32_t topk = T::kTopK;
+    uint32_t threshold = 0;
+    uint32_t examined_mask = 0;
+    bool take_all_equals = false;
+
+    {
+      AlignedVector<uint32_t, 2> zero;
+      zero.fill(0);
+      if (tx < kRadixLanes) zero.store(smem.histogram, tx);
+
+#pragma unroll
+      for (uint32_t round = 0; round < T::kRadixRounds; ++round) {
+        __syncthreads();
+        const uint32_t shift = 24 - round * 8;
+        uint32_t bin[kVecSize];
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize; ++i) {
+          bin[i] = (keys[i] >> shift) & 0xff;
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize; ++i) {
+          if (active[i]) atomicAdd(&smem.histogram[bin[i]], 1);
+        }
+        __syncthreads();
+
+        if (tx < kRadixLanes) {
+          AlignedVector<uint32_t, 2> hist;
+          hist.load(smem.histogram, tx);
+          const auto local_val = hist[0] + hist[1];
+          const auto warp_inc = device::warp::inclusive_sum(local_val, lane_id);
+          if (lane_id == 31) smem.warp_sum[0][warp_id] = warp_inc;
+          moe::radix::bar_sync(BAR_SUM, kRadixLanes);
+          const auto inter = __reduce_add_sync(0xFFFFFFFF, lane_id < warp_id ? smem.warp_sum[0][lane_id] : 0u);
+          const auto prefix = inter + warp_inc;
+          const auto above_r = total_active - prefix;
+          const auto above_m = above_r + hist[1];
+          const auto above_l = above_m + hist[0];
+          if (above_r < topk && above_m >= topk) {
+            smem.match[round] = {tx * 2 + 1, above_r, hist[1]};
+          } else if (above_m < topk && above_l >= topk) {
+            smem.match[round] = {tx * 2 + 0, above_m, hist[0]};
+          }
+        }
+        __syncthreads();
+
+        const auto [threshold_bin, above_count, equal_count] = smem.match[round];
+        threshold |= threshold_bin << shift;
+        examined_mask |= 0xffu << shift;
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize; ++i) {
+          active[i] &= (bin[i] == threshold_bin);
+        }
+        total_active = equal_count;
+        topk -= above_count;
+        if (topk == equal_count) {
+          take_all_equals = true;
+          break;
+        }
+        if (round + 1 < T::kRadixRounds && tx < kRadixLanes) zero.store(smem.histogram, tx);
+      }
+    }
+
+    bool selected[kVecSize];
+    if (take_all_equals) {
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        selected[i] = active[i] || (keys[i] & examined_mask) > threshold;
+      }
+    } else {
+      uint32_t cnt = 0;
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        cnt += active[i] ? 1 : 0;
+      }
+      uint32_t rank = moe::radix::block_exclusive_sum(cnt, lane_id, warp_id, smem.warp_sum[1]);
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        const bool eq_win = active[i] && rank < topk;
+        if (active[i]) ++rank;
+        selected[i] = eq_win || (keys[i] & examined_mask) > threshold;
+      }
+    }
+
+    uint32_t selected_cnt = 0;
+#pragma unroll
+    for (uint32_t i = 0; i < kVecSize; ++i) {
+      selected_cnt += selected[i] ? 1 : 0;
+    }
+    uint32_t slot = moe::radix::block_exclusive_sum(selected_cnt, lane_id, warp_id, smem.warp_sum[2]);
+#pragma unroll
+    for (uint32_t i = 0; i < kVecSize; ++i) {
+      if (selected[i] && slot < T::kTopK) {
+        smem.wid[slot] = static_cast<int32_t>(tx * kVecSize + i);
+        smem.wact[slot] = act[i];
+        ++slot;
+      }
+    }
+    __syncthreads();
+
+    if (tx < T::kTopK) {
+      auto wv = smem.wact[tx];
+      const auto id = smem.wid[tx];
+      float sum = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0; i < T::kTopK; ++i) {
+        sum += smem.wact[i];
+      }
+      const auto norm = (sum > 0.0f) ? sum : 1.0f;
+      if (params.renormalize) wv = wv / norm;
+      if (params.apply_scale) wv = wv * params.routed_scaling_factor;
+      const uint64_t off = static_cast<uint64_t>(m) * T::kTopK + tx;
+      params.staged_topk_idx[off] = static_cast<int64_t>(id);
+      params.staged_topk_weights[off] = id >= 0 ? wv : 0.0f;
+    }
+  }
+
+  // 2. Register-resident BF16 rounding + channel-wise E4M3 quantization.
+  const fp32_t* src = params.logits + static_cast<long long>(m) * params.logits_stride + T::kNumExperts;
+  const int num_chunks = params.latent / (static_cast<int>(kBlockSize) * 8);
+  float vals[kMaxChunks][8];
+  float local_max = 0.0f;
+
+#pragma unroll
+  for (int c = 0; c < kMaxChunks; ++c) {
+    if (c < num_chunks) {
+      const int col = c * static_cast<int>(kBlockSize) * 8 + static_cast<int>(tx) * 8;
+      AlignedVector<fp32x2_t, 2> v0, v1;
+      v0.load(src, (col / 4) + 0);
+      v1.load(src, (col / 4) + 1);
+      const float raw[8] = {
+          v0[0].x, v0[0].y, v0[1].x, v0[1].y, v1[0].x, v1[0].y, v1[1].x, v1[1].y};
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float b = __bfloat162float(__float2bfloat16_rn(raw[j]));
+        vals[c][j] = b;
+        local_max = fmaxf(local_max, fabsf(b));
+      }
+    }
+  }
+
+  local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+  local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 2));
+  local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 4));
+  local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 8));
+  local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 16));
+  if (lane_id == 0) {
+    smem_warp_max[warp_id] = local_max;
+  }
+  __syncthreads();
+
+  if (warp_id == 0) {
+    float row_max = lane_id < kNumWarps ? smem_warp_max[lane_id] : 0.0f;
+    row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, 1));
+    row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, 2));
+    row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, 4));
+    if (lane_id == 0) {
+      const float scale = fmaxf(row_max, 1e-10f) / 448.0f;
+      smem_scale = scale;
+      params.staged_scales[m] = scale;
+    }
+  }
+  __syncthreads();
+
+  const float scale_inv = 1.0f / smem_scale;
+  fp8_e4m3_t* dst_row = params.staged_tokens + static_cast<uint64_t>(m) * params.latent;
+
+#pragma unroll
+  for (int c = 0; c < kMaxChunks; ++c) {
+    if (c < num_chunks) {
+      const int col = c * static_cast<int>(kBlockSize) * 8 + static_cast<int>(tx) * 8;
+      AlignedVector<fp8x2_e4m3_t, 4> packed;
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        packed[p] = fp8x2_e4m3_t(
+            make_float2(vals[c][2 * p + 0] * scale_inv, vals[c][2 * p + 1] * scale_inv));
+      }
+      packed.store(reinterpret_cast<fp8x2_e4m3_t*>(dst_row), col / 8);
+    }
+  }
+}
+
+template <bool kUsePDL>
+struct FusedFrontFp8PreDispatchKernel {
+  static void
+  run(const tvm::ffi::TensorView merged,              // [M, E + latent] fp32
+      const tvm::ffi::TensorView bias,                // [E] fp32
+      const tvm::ffi::TensorView staged_tokens,       // [capacity, latent] fp8_e4m3fn
+      const tvm::ffi::TensorView staged_scales,       // [capacity, 1] fp32
+      const tvm::ffi::TensorView staged_topk_idx,     // [capacity, topk] int64
+      const tvm::ffi::TensorView staged_topk_weights, // [capacity, topk] fp32
+      int64_t topk,
+      double routed_scaling_factor,
+      bool renormalize,
+      bool apply_scale) {
+    using namespace host;
+
+    auto M_ = SymbolicSize{"num_tokens"};
+    auto Cap_ = SymbolicSize{"capacity"};
+    auto W_ = SymbolicSize{"merged_width"};
+    auto L_ = SymbolicSize{"latent"};
+    auto E_ = SymbolicSize{"num_experts"};
+    auto K_ = SymbolicSize{"topk"};
+    auto One_ = SymbolicSize{"one"};
+    auto device = SymbolicDevice{};
+    device.set_options<kDLCUDA>();
+
+    TensorMatcher({M_, W_}).with_dtype<fp32_t>().with_device(device).with_strides({-1, 1}).verify(merged);
+    TensorMatcher({E_}).with_dtype<fp32_t>().with_device(device).verify(bias);
+    TensorMatcher({Cap_, L_}).with_dtype<fp8_e4m3_t>().with_device(device).verify(staged_tokens);
+    TensorMatcher({Cap_, One_}).with_dtype<fp32_t>().with_device(device).verify(staged_scales);
+    TensorMatcher({Cap_, K_}).with_dtype<int64_t>().with_device(device).verify(staged_topk_idx);
+    TensorMatcher({Cap_, K_}).with_dtype<fp32_t>().with_device(device).verify(staged_topk_weights);
+
+    const int M = static_cast<int>(M_.unwrap());
+    const int capacity = static_cast<int>(Cap_.unwrap());
+    const int latent = static_cast<int>(L_.unwrap());
+    RuntimeCheck(
+        E_.unwrap() == kFGTNumExperts && K_.unwrap() == kFGTTopK && topk == kFGTTopK && One_.unwrap() == 1,
+        "fused_front_fp8_pre_dispatch requires E=896, topk=16, scales=[capacity, 1]");
+    RuntimeCheck(
+        static_cast<int>(W_.unwrap()) == static_cast<int>(kFGTNumExperts) + latent,
+        "fused_front_fp8_pre_dispatch: merged width must be num_experts + latent");
+    RuntimeCheck(
+        latent > 0 && latent <= 7168 && latent % (224 * 8) == 0 && merged.stride(0) % 4 == 0,
+        "fused_front_fp8_pre_dispatch: latent must be a multiple of 1792 <= 7168");
+    RuntimeCheck(M >= 0 && M <= capacity, "fused_front_fp8_pre_dispatch: M exceeds capacity");
+
+    const int unused_slots = (capacity - M) * static_cast<int>(kFGTTopK);
+    const int tail_blocks = unused_slots > 0 ? std::min(39, (unused_slots + 223) / 224) : 0;
+    const int total_blocks = M + tail_blocks;
+    if (total_blocks == 0) return;
+
+    auto params = MoEFrontFp8PreDispatchParams{};
+    params.bias = static_cast<const fp32_t*>(bias.data_ptr());
+    params.logits = static_cast<const fp32_t*>(merged.data_ptr());
+    params.staged_tokens = static_cast<fp8_e4m3_t*>(staged_tokens.data_ptr());
+    params.staged_scales = static_cast<fp32_t*>(staged_scales.data_ptr());
+    params.staged_topk_idx = static_cast<int64_t*>(staged_topk_idx.data_ptr());
+    params.staged_topk_weights = static_cast<fp32_t*>(staged_topk_weights.data_ptr());
+    params.M = M;
+    params.capacity = capacity;
+    params.logits_stride = static_cast<int>(merged.stride(0));
+    params.latent = latent;
+    params.routed_scaling_factor = static_cast<float>(routed_scaling_factor);
+    params.renormalize = renormalize ? 1 : 0;
+    params.apply_scale = apply_scale ? 1 : 0;
+
+    LaunchKernel(static_cast<uint32_t>(total_blocks), 224, device.unwrap())
+        .enable_pdl(kUsePDL)(fused_front_fp8_pre_dispatch_kernel<kUsePDL>, params);
+  }
+};
+#endif
 
 }  // namespace sglang

@@ -154,5 +154,30 @@ def linear_bf16_fp32(
         z = torch.empty(x.size(0), y.size(0), dtype=torch.float32, device=x.device)
         deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, y, z)
         return z
+    elif (
+        not envs.SGLANG_OPT_BF16_FP32_GEMM_ALGO.is_set()
+        and x.is_cuda
+        and x.dtype == torch.bfloat16
+        and y.dtype == torch.bfloat16
+        and x.dim() == 2
+        and y.dim() == 2
+        and x.size(0) >= 512
+        and x.size(1) % 16 == 0
+        and y.size(0) % 2 == 0
+        and x.is_contiguous()
+        and y.is_contiguous()
+    ):
+        from sglang.srt.layers import deep_gemm_wrapper
+        from sglang.srt.utils import is_sail
+
+        if (
+            is_sail()
+            and deep_gemm_wrapper.ENABLE_JIT_DEEPGEMM
+            and current_arch().is_sm(8, 9)
+        ):
+            z = torch.empty(x.size(0), y.size(0), dtype=torch.float32, device=x.device)
+            deep_gemm_wrapper.gemm_nt_bf16bf16f32(x, y, z)
+            return z
+        return _linear_bf16_fp32_cublas(x, y)
     else:
         return _linear_bf16_fp32_cublas(x, y)

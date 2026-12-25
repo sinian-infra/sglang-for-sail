@@ -43,9 +43,14 @@ from sglang.srt.model_executor.cuda_graph_config import cuda_graph_fully_disable
 from sglang.srt.model_executor.runner import get_is_capture_mode
 from sglang.srt.models.deepseek_common.utils import _device_sm
 from sglang.srt.multimodal.dsv41.vl_routing import vision_topk
-from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    attn_dp_enabled_of,
+    get_exec,
+    get_parallel,
+    get_server_args,
+)
 from sglang.srt.utils import is_hip, is_sail, is_sm100_supported
-from sglang.srt.utils.common import ceil_div
+from sglang.srt.utils.common import ceil_align, ceil_div
 
 if TYPE_CHECKING:
     from deep_gemm import SymmBuffer
@@ -57,8 +62,170 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MEGA_MOE_SYMM_BUFFER: dict = {}
+_RESOLVED_MAX_RUNNING_REQUESTS: Optional[int] = None
 _is_hip = is_hip()
 _is_sail = is_sail()
+
+
+def set_mega_moe_resolved_max_running_requests(
+    max_running_requests: Optional[int], *, is_draft: bool = False
+) -> None:
+    """Publish the KV/Mamba-pool-resolved per-worker request cap before lazy
+    MegaMoE buffer allocation, synchronizing across the MoE EP group on SAIL so
+    every EP peer chooses an identical symmetric-buffer capacity."""
+    global _RESOLVED_MAX_RUNNING_REQUESTS
+    if (
+        is_draft
+        or max_running_requests is None
+        or max_running_requests <= 0
+        or _MEGA_MOE_SYMM_BUFFER
+    ):
+        return
+    resolved = int(max_running_requests)
+    if (
+        _is_sail
+        and get_moe_a2a_backend().is_megamoe()
+        and not envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.is_set()
+    ):
+        parallel = get_parallel()
+        if (
+            getattr(parallel, "moe_ep_size", 1) > 1
+            and getattr(parallel, "moe_ep_group", None) is not None
+        ):
+            import torch.distributed as dist
+
+            cap_tensor = torch.tensor(resolved, dtype=torch.int64)
+            dist.all_reduce(
+                cap_tensor,
+                op=dist.ReduceOp.MAX,
+                group=parallel.moe_ep_group.cpu_group,
+            )
+            resolved = int(cap_tensor.item())
+    _RESOLVED_MAX_RUNNING_REQUESTS = resolved
+
+
+def get_mega_moe_num_max_tokens_per_rank(
+    *, model_arch: Optional[str] = None
+) -> int:
+    """Return the per-rank token capacity for DeepGEMM MegaMoE symmetric buffers.
+
+    Honors SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK whenever explicitly
+    set; otherwise on SAIL PPU right-sizes the symmetric workspace to the strict
+    upper bound of per-rank prefill and decode/verify rows (aligned to 256) to
+    avoid multi-gigabyte combine-slot stride TLB thrashing and excess HBM usage.
+    """
+    default_cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    if (
+        not _is_sail
+        or envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.is_set()
+    ):
+        return default_cap
+
+    server_args = get_server_args()
+    if server_args is None:
+        return default_cap
+
+    from sglang.srt.arg_groups.model_override_base import resolving_view
+    from sglang.srt.arg_groups.overrides import max_speculative_num_draft_tokens
+    from sglang.srt.configs.model_config import KIMI_K3_ARCHS
+
+    cfg = resolving_view(server_args)
+    if (cfg.pp_size or 1) > 1 and getattr(cfg, "enable_dynamic_chunking", False):
+        return default_cap
+
+    tp_size = max(1, int(cfg.tp_size or 1))
+    attn_dp_size = max(1, int(cfg.attn_dp_size or 1))
+    attn_cp_size = max(1, int(cfg.attn_cp_size or 1))
+    if model_arch is None:
+        from sglang.srt.arg_groups.model_override_base import model_config_of
+
+        try:
+            mc = model_config_of(server_args)
+            archs = getattr(mc.hf_config, "architectures", None)
+            if archs:
+                model_arch = archs[0]
+        except Exception:
+            model_arch = None
+    kimi = model_arch in KIMI_K3_ARCHS
+
+    cg_cfg = getattr(cfg, "cuda_graph_config", None)
+    if cfg.disaggregation_mode == "decode":
+        prefill_per_rank = 0
+    else:
+        chunked = getattr(cfg, "chunked_prefill_size", None)
+        if chunked is None or chunked <= 0:
+            return default_cap
+        prefill_tokens = max(
+            int(chunked), int(getattr(cfg, "max_prefill_tokens", 0) or 0)
+        )
+        prefill_graph = cg_cfg.prefill if cg_cfg is not None else None
+        if prefill_graph is not None and prefill_graph.backend != "disabled":
+            prefill_tokens = max(
+                prefill_tokens,
+                int(prefill_graph.max_bs or 0),
+                max(prefill_graph.bs or [0]),
+            )
+        if cfg.enable_prefill_cp and attn_cp_size > 1:
+            qwen_interleave = (
+                model_arch == "Qwen4ExpForConditionalGeneration"
+                and cfg.cp_strategy == "interleave"
+            )
+            token_alignment = attn_cp_size if (kimi or qwen_interleave) else 1
+            local_chunk = ceil_div(prefill_tokens, attn_cp_size)
+            prefill_per_rank = ceil_align(local_chunk, token_alignment)
+        elif attn_dp_enabled_of(cfg):
+            token_alignment = max(tp_size // attn_dp_size // attn_cp_size, 1)
+            local_chunk = prefill_tokens
+            if attn_cp_size == 1 and token_alignment > 1:
+                prefill_per_rank = ceil_div(local_chunk, token_alignment)
+            else:
+                prefill_per_rank = ceil_align(local_chunk, token_alignment)
+        elif kimi and tp_size // attn_cp_size > 1:
+            prefill_per_rank = ceil_div(prefill_tokens, tp_size // attn_cp_size)
+        else:
+            token_alignment = max(tp_size // attn_cp_size, 1)
+            prefill_per_rank = ceil_align(prefill_tokens, token_alignment)
+
+    if cfg.disaggregation_mode == "prefill":
+        decode_per_rank = 0
+    else:
+        tokens_per_req = 1
+        if getattr(cfg, "speculative_algorithm", None):
+            draft_tokens = (
+                max_speculative_num_draft_tokens(server_args)
+                or getattr(cfg, "speculative_num_draft_tokens", None)
+                or 1
+            )
+            eagle_topk = getattr(cfg, "speculative_eagle_topk", None) or 1
+            tokens_per_req = max(1, int(draft_tokens), int(eagle_topk))
+
+        decode_graph = cg_cfg.decode if cg_cfg is not None else None
+        decode_graph_bs = int(
+            (decode_graph.max_bs if decode_graph is not None else 0) or 0
+        )
+        if decode_graph is not None and decode_graph.bs:
+            decode_graph_bs = max(decode_graph_bs, max(decode_graph.bs))
+
+        if _RESOLVED_MAX_RUNNING_REQUESTS is not None:
+            per_dp_reqs = _RESOLVED_MAX_RUNNING_REQUESTS
+        elif cfg.max_running_requests is not None:
+            per_dp_reqs = max(1, int(cfg.max_running_requests) // attn_dp_size)
+        else:
+            per_dp_reqs = 4096
+            max_total_tokens = getattr(cfg, "max_total_tokens", None)
+            if max_total_tokens is not None and max_total_tokens > 0:
+                per_dp_reqs = min(per_dp_reqs, max(1, int(max_total_tokens) // 2))
+            max_mamba = getattr(cfg, "max_mamba_cache_size", None)
+            if max_mamba is not None and max_mamba > 0:
+                per_dp_reqs = min(per_dp_reqs, int(max_mamba))
+
+        eager_reqs = ceil_align(
+            max(1, per_dp_reqs), max(1, tp_size // attn_dp_size)
+        )
+        decode_per_rank = max(decode_graph_bs, eager_reqs) * tokens_per_req
+
+    required = ceil_align(max(prefill_per_rank, decode_per_rank, 256), 256)
+    return min(default_cap, required)
 
 
 def _use_amd_flydsl_mega_moe() -> bool:
@@ -328,7 +495,8 @@ def should_use_mega_moe(moe: DeepseekV2MoE, hidden_states: torch.Tensor) -> bool
                 )
     else:
         max_tokens_per_rank = hidden_states.shape[0]
-    cap = envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+    arch = (getattr(moe.config, "architectures", None) or [None])[0]
+    cap = get_mega_moe_num_max_tokens_per_rank(model_arch=arch)
     ret = max_tokens_per_rank <= cap
     if not ret and fp8_channelwise:
         raise RuntimeError(
@@ -453,6 +621,7 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     from sglang.srt.runtime_context import get_parallel
 
     config = moe.config
+    arch = (getattr(config, "architectures", None) or [None])[0]
     intermediate_hidden = getattr(config, "moe_intermediate_size", None)
     if intermediate_hidden is None:
         intermediate_hidden = config.intermediate_size
@@ -461,8 +630,8 @@ def _mega_moe_buffer(moe: DeepseekV2MoE):
     return _get_mega_moe_symm_buffer(
         get_parallel().moe_ep_group.device_group,
         num_experts=moe.experts.num_experts,
-        num_max_tokens_per_rank=(
-            envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        num_max_tokens_per_rank=get_mega_moe_num_max_tokens_per_rank(
+            model_arch=arch
         ),
         num_topk=config.num_experts_per_tok + num_fused_shared,
         hidden=config.hidden_size,
@@ -811,7 +980,9 @@ def run_mega_routed_experts(
     from sglang.srt.runtime_context import get_parallel
 
     num_max_tokens_per_rank = (
-        envs.SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK.get()
+        buf.x.shape[0]
+        if buf is not None
+        else get_mega_moe_num_max_tokens_per_rank()
     )
     assert num_tokens <= num_max_tokens_per_rank, (
         f"mega MoE: num_tokens={num_tokens} exceeds cap "

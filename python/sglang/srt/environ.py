@@ -2818,6 +2818,10 @@ class Envs:
     # -11.7% 64K prefill TTFT); small-M decode-only workloads may see higher
     # TPOT than BF16.
     SGLANG_SAIL_KIMI_DENSE_W8A8 = EnvBool(False)
+    # Overlap replicated shared_experts with DeepEP dispatch/combine windows on SAIL.
+    SGLANG_SAIL_K3_DEEPEP_SHARED_OVERLAP = EnvBool(True)
+    # Enable concurrent side-stream shared_experts SBO during SAIL prefill.
+    SGLANG_SAIL_K3_PREFILL_SBO = EnvBool(False)
     # Use vectorized SM8x/SM89 CUDA attention-residual aggregation kernel.
     SGLANG_ATTN_RES_SM8X_CUDA = EnvBool(True)
     SGLANG_SAIL_DEEPGEMM_MOE = EnvBool(False)
