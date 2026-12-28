@@ -123,11 +123,15 @@ def pcg_dsa_indexer_prefill_split(
     # Fused path stores K and computes q_fp8 + head gate in the
     # fused kernels, sliced to the unpadded count. Single stream: the split op is
     # captured, so the dual-stream overlap is disabled.
-    if indexer.use_dsa_indexer_fusion and not in_cp:
+    if (
+        indexer.use_dsa_indexer_fusion
+        and not in_cp
+        and (positions.ndim == 1 or not forward_batch.contains_mm_inputs())
+    ):
         q_fp8, weights = indexer._fused_q_prepare_and_store(
             x,
             q_lora,
-            positions,
+            positions[0] if positions.ndim == 2 else positions,
             forward_batch,
             layer_id,
             act_quant,
@@ -180,14 +184,33 @@ def pcg_dsa_indexer_prefill_split(
             from sglang.kernels.ops.quantization.int8_kernel import per_token_quant_int8
 
             q_fp8, q_scale = per_token_quant_int8(query.contiguous())
+        elif indexer.use_fp4:
+            from sglang.kernels.ops.attention.dsa.triton_kernel import (
+                downcast_to_mxfp4_indexer,
+            )
+
+            q_packed, q_sf = downcast_to_mxfp4_indexer(query, -1)
+            q_fp8 = (q_packed, q_sf)
+            q_scale = None
         else:
             q_fp8, q_scale = indexer._quantize_query(query, act_quant)
         # Reuse the compiled head-gate util shared with the eager path.
-        weights = (  # same head-gate choice as the eager CP branch
-            indexer._scale_head_gates(weights_raw, q_scale)
-            if indexer.use_dsa_indexer_fusion
-            else indexer._get_logits_head_gate(x, q_scale)
-        )
+        if indexer.use_fp4:
+            weights = (
+                indexer._scale_head_gates_no_q_scale(weights_raw)
+                if indexer.use_dsa_indexer_fusion
+                else indexer._get_logits_head_gate_no_q_scale(x)
+            )
+            if not in_cp:
+                weights = weights[:extend_num_tokens]
+        else:
+            weights = (  # same head-gate choice as the eager CP branch
+                indexer._scale_head_gates(weights_raw, q_scale)
+                if indexer.use_dsa_indexer_fusion
+                else indexer._get_logits_head_gate(x, q_scale)
+            )
+            if not in_cp:
+                weights = weights[:extend_num_tokens]
     # Store K cache + ragged top-k, sliced to the unpadded count and writing into
     # the static padded topk_result buffer (the graph contract). Mirrors the eager
     # path's store + _get_topk_ragged.
@@ -207,11 +230,20 @@ def pcg_dsa_indexer_prefill_split(
     )
     if not return_indices:
         return
+    q_for_topk = (
+        q_fp8
+        if in_cp
+        else (
+            (q_fp8[0][:extend_num_tokens], q_fp8[1][:extend_num_tokens])
+            if isinstance(q_fp8, tuple)
+            else q_fp8[:extend_num_tokens]
+        )
+    )
     indexer._get_topk_ragged(
         False,
         forward_batch,
         layer_id,
-        q_fp8 if in_cp else q_fp8[:extend_num_tokens],
+        q_for_topk,
         weights,
         metadata,
         topk_result,

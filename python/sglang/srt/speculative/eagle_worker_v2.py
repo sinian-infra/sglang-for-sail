@@ -896,15 +896,17 @@ class EagleDraftWorker(EagleDraftWorkerBase):
         forward_batch.draft_step_fold = fold
         mrope = None
         if fold is not None and self.draft_runner.model_config.model_is_mrope:
-            mrope = forward_batch.mrope_positions
+            mrope_candidate = forward_batch.mrope_positions
             positions = forward_batch.positions
             if (
-                mrope.shape != (3, positions.numel())
-                or mrope.dtype != positions.dtype
-                or mrope.untyped_storage().data_ptr()
-                == positions.untyped_storage().data_ptr()
+                mrope_candidate is not None
+                and mrope_candidate.shape == (3, positions.numel())
+                and mrope_candidate.dtype == positions.dtype
+                and mrope_candidate.stride(1) == 1
+                and mrope_candidate.untyped_storage().data_ptr()
+                != positions.untyped_storage().data_ptr()
             ):
-                mrope = None  # aliased operands keep the sequential updates
+                mrope = mrope_candidate
 
         # Forward multiple steps
         scores = None
@@ -1825,6 +1827,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
             draft_batch.global_num_tokens_for_logprob = (
                 batch.global_num_tokens_for_logprob
             )
+            draft_batch.dp_all_num_tokens = batch.dp_all_num_tokens
         if draft_batch.spec_info is None:
             hidden_size, hidden_dtype = get_draft_recurrent_hidden_state_spec(
                 self.draft_worker.draft_runner

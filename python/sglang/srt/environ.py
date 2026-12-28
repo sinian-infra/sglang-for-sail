@@ -740,6 +740,16 @@ class Envs:
     SGLANG_AITER_DECODE_PARTITION_BUCKETS = EnvBool(True)
     # size the KV pool after CUDA-graph capture
     SGLANG_ENABLE_POST_CAPTURE_KV_SIZING = EnvBool(False)
+    # GLM LoopLM: run the few-row sparse decode of an fp8 KV cache on the fused CUDA
+    # kernels (glm_loop_fp8_sparse_decode, SM100 / SM103 / SM107) instead of the Triton
+    # split-K; a JIT toolchain older than CUDA 13.0 keeps the split-K.
+    SGLANG_ENABLE_GLM_LOOP_FUSED_FP8_DECODE = EnvBool(True)
+    SGLANG_ENABLE_GLM_LOOP_FUSED_FP4_DECODE = EnvBool(None)
+    SGLANG_ENABLE_GLM_LOOP_FLASHMLA_FP4_DECODE = EnvBool(False)
+    SGLANG_ENABLE_GLM_LOOP_COMPACT_KV_DECODE = EnvBool(None)
+    SGLANG_OPT_GLM_LOOP_SINGLE_SPLIT_OUTPUT = EnvBool(True)
+    SGLANG_ENABLE_GLM_LOOP_FUSED_H64_DECODE = EnvBool(True)
+    SGLANG_ENABLE_GLM_LOOP_DECODE_PREP = EnvBool(True)
     # Index a compact-window DFLASH draft KV pool by the hybrid-SWA target's
     # sliding-window slots (pool and HiCache host pool sized like the target's
     # SWA pool) instead of its full-attention slots. Needs draft window <= the

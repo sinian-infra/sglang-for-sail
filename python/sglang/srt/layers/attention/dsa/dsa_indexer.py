@@ -607,6 +607,9 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 device=get_device().device,
             )
         )
+        self._fp32_cos_sin_cache = (
+            None if self.rotary_emb is None else self.rotary_emb.cos_sin_cache
+        )
         if self.use_aiter_fused_fp8_writer and not (
             hasattr(self.rotary_emb, "cos_cache")
             and hasattr(self.rotary_emb, "sin_cache")
@@ -809,7 +812,12 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
     @property
     def _indexer_cos_sin_cache(self) -> torch.Tensor:
-        return self.rotary_emb.cos_sin_cache
+        cache = getattr(self, "_fp32_cos_sin_cache", None)
+        ref = self.rotary_emb.cos_sin_cache
+        if cache is None or cache.device != ref.device or cache.dtype != torch.float32:
+            cache = ref if ref.dtype == torch.float32 else ref.float()
+            self._fp32_cos_sin_cache = cache
+        return cache
 
     def prepare_merged_k_gate(self) -> None:
         # Post-load, before graph capture: the bf16-head-gate decode reads x once
@@ -1552,8 +1560,10 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                     f"_get_k_bf16 received a {len(x)}-tuple; expected a plain tensor "
                     "or a 3-tuple (fp8, scale, bf16) from fused_rms_fp8_group_quant."
                 )
-        # Non-fusion path only; self.wk does not exist when fusion is on.
-        key, _ = self.wk(x)
+        if self.use_dsa_indexer_fusion:
+            key, _ = self._fused_k_weights(x)
+        else:
+            key, _ = self.wk(x)
         key = self.k_norm(key)
         if not self.skip_rope:
             k_rope, _ = torch.split(
@@ -1562,7 +1572,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
 
             # Rotary may update both inputs in place, so the K-only path must
             # not alias its dummy query with the key.
-            if _is_cuda or _is_hip or _is_xpu:
+            if _is_cuda or is_sail() or _is_hip or _is_xpu:
                 dummy_q_rope = torch.empty_like(k_rope)
             else:
                 dummy_q_rope = k_rope
@@ -1702,6 +1712,8 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
         # to the unpadded count; the returned q/weights are sliced to match.
         q_scale_gate = self.softmax_scale * self.n_heads**-0.5
         out_cache_loc = forward_batch.out_cache_loc
+        if positions.ndim == 2:
+            positions = positions[0]
         if num_tokens is not None:
             positions = positions[:num_tokens]
             out_cache_loc = out_cache_loc[:num_tokens]
@@ -3157,7 +3169,11 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
                 act_quant=act_quant,
                 out_cache_loc=out_cache_loc,
             )
-        elif self.use_dsa_indexer_fusion:
+        elif self.use_dsa_indexer_fusion and (
+            positions.ndim == 1 or not forward_batch.contains_mm_inputs()
+        ):
+            if positions.ndim == 2:
+                positions = positions[0]
             key_raw, _ = self._fused_k_weights(x)
             if num_tokens is not None:
                 assert num_tokens <= key_raw.shape[0]
@@ -3718,6 +3734,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and not self.bf16_indexer
             and not in_piecewise_or_breakable_cuda_graph
             and forward_batch.attn_cp_metadata is None
+            and (positions.ndim == 1 or not forward_batch.contains_mm_inputs())
         ) or (
             # The merged NoPE shortcut uses an FP8-only Q/head-gate kernel.
             self._wk_gate_weight is not None
@@ -3731,6 +3748,7 @@ class Indexer(DSANPUIndexerMixin, BaseFusedOp):
             and not weights_proj_lora
             and isinstance(x, torch.Tensor)
             and not is_cp_active(forward_batch)
+            and (positions.ndim == 1 or not forward_batch.contains_mm_inputs())
         ):
             q_fp8, weights = self._fused_q_prepare_and_store(
                 x, q_lora, positions, forward_batch, layer_id, act_quant

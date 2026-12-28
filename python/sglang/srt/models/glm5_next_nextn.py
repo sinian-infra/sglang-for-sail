@@ -26,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 
 class Glm5NextForConditionalGenerationNextN(DeepseekV3ForCausalLMNextN):
+    # The target's load_weights reads this and a draft never skips weights on it.
+    builds_visual = True
     packed_modules_mapping = {
         **DeepseekV3ForCausalLMNextN.packed_modules_mapping,
         "fused_qkv_a_proj_with_mqa": ["q_a_proj", "kv_a_proj_with_mqa"],

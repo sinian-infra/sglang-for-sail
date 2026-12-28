@@ -14,8 +14,10 @@ from sglang.kernels.ops.quantization.fp8_kernel import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers import deep_gemm_wrapper
+from sglang.srt.layers.attention.dsa import dsa_loop
 from sglang.srt.layers.attention.dsa.utils import is_graph_dsa_split_op_surface
 from sglang.srt.layers.attention.dsa_backend import (
+    DeepseekSparseAttnBackend,
     prepare_kv_for_attention,
     uses_raw_fp8_dsa_kv_layout,
 )
@@ -38,6 +40,7 @@ from sglang.srt.layers.dcp.layout import (
 )
 from sglang.srt.layers.layer_boundary import get_attn_tp_context
 from sglang.srt.layers.logits_processor import get_in_autotune_dummy_run
+from sglang.srt.layers.rotary_embedding.mrope import MRotaryEmbedding
 from sglang.srt.lora.utils import kv_b_lora_correction
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
@@ -158,6 +161,8 @@ def _finish_absorb_output(module, attn_bmm_output, attention_output_gate, topk_i
             module, attn_bmm_output, attention_output_gate
         )
     output, _ = module.o_proj(attn_bmm_output)
+    if module.loop_return_topk:
+        return output, topk_indices
     if module.next_skip_topk is None:
         return output
     return output, topk_indices if module.next_skip_topk else None
@@ -203,6 +208,46 @@ class DeepseekMLAForwardMixin:
             # Captured graphs keep the gathered buffer's address on weight reload.
             cached.copy_(weights)
         return self._dcp_v_weights
+
+    def _loop_padded_query(
+        self: DeepseekV2AttentionMLA,
+        forward_batch: ForwardBatch,
+        q_nope: torch.Tensor,
+        *,
+        uses_other_query_path: bool,
+        llama_4_scaling: Optional[torch.Tensor],
+    ) -> Optional[torch.Tensor]:
+        """The zeroed head-padded buffer this GLM LoopLM slot assembles its MLA
+        query in, or None to hand q_nope_out and q_pe to the backend apart."""
+        buffer = self.loop_query_buffer
+        if (
+            buffer is None
+            or self.needs_unfused_mla_qkv
+            or uses_other_query_path
+            or llama_4_scaling is not None
+        ):
+            return None
+        if self.current_attention_backend not in FORWARD_ABSORB_CORE_ATTENTION_BACKENDS:
+            return None
+        if self.use_deep_gemm_bmm or self.w_kc.dtype != torch.bfloat16:
+            return None
+        if is_kv_b_lora_active(self) or _SGLANG_EXPERIMENTAL_LORA_OPTI:
+            return None
+        if not isinstance(self.rotary_emb, MRotaryEmbedding):
+            return None
+        backend = get_attn_backend()
+        if not isinstance(backend, DeepseekSparseAttnBackend):
+            return None
+        num_heads = backend.loop_padded_query_heads(forward_batch, self.attn_mqa)
+        if num_heads is None:
+            return None
+        return buffer.take(
+            num_rows=q_nope.shape[0],
+            num_heads=num_heads,
+            head_dim=self.kv_lora_rank + self.qk_rope_head_dim,
+            dtype=q_nope.dtype,
+            device=q_nope.device,
+        )
 
     def is_dcp_mla_decode_phase(
         self: DeepseekV2AttentionMLA, forward_batch: ForwardBatch
@@ -751,85 +796,115 @@ class DeepseekMLAForwardMixin:
             # bmm+concat+cast kernel (launched after rope below) writes the
             # fp8 q directly into the q8kv8 backend buffer.
             q_nope_out = None
+            padded_query = None
         else:
-            kv_b_lora = kv_b_lora_correction(self)
-            if _SGLANG_EXPERIMENTAL_LORA_OPTI:
-                # Fork the kv_b q-correction A-step onto the LoRA side stream to overlap the bmm.
-                from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
-                    kv_b_lora_q_prepare,
+            padded_query = self._loop_padded_query(
+                forward_batch,
+                q_nope,
+                uses_other_query_path=(
+                    cp_overlap is not None or self._q8kv8_qprep_overlap_pending
+                ),
+                llama_4_scaling=llama_4_scaling,
+            )
+            if padded_query is not None:
+                out_view = padded_query[:, : self.num_local_heads, : self.kv_lora_rank]
+                torch.bmm(
+                    q_nope.transpose(0, 1),
+                    self.w_kc,
+                    out=out_view.transpose(0, 1),
                 )
-
-                _kvb_q = kv_b_lora_q_prepare(self, q_nope)
-            elif kv_b_lora == "v2":
-                from sglang.srt.lora.dense import mla_correction
-
-                _kvb_q = mla_correction.prepare_q_correction(self, q_nope)
-
-            if self.use_deep_gemm_bmm:
-                (
-                    q_nope_val,
-                    q_nope_scale,
-                    masked_m,
-                    expected_m,
-                    aligned_m,
-                ) = per_token_group_quant_mla_deep_gemm_masked_fp8(
-                    q_nope.transpose(0, 1)
-                )
-                q_nope_out = q_nope.new_empty(
-                    (self.num_local_heads, aligned_m, self.kv_lora_rank)
-                )
-                deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
-                    (q_nope_val, q_nope_scale),
-                    (self.w_kc, self.w_scale_k),
-                    q_nope_out,
-                    masked_m,
-                    expected_m,
-                )
-                q_nope_out = q_nope_out[:, :expected_m, :]
-            elif self.w_kc.dtype == torch.float8_e4m3fn and not _is_sail:
-                if _is_cpu:
-                    q_nope_out = torch.bmm(
-                        q_nope.to(torch.bfloat16).transpose(0, 1),
-                        self.w_kc.to(torch.bfloat16) * self.w_scale,
-                    )
-                else:
-                    # fix bmm_fp8 error under cublas12.9 caused by bumpallocator, detail in pr#11612
-                    q_nope_val, q_nope_scale = per_tensor_quant_mla_fp8(
-                        q_nope.transpose(0, 1),
-                        (
-                            torch.zeros((1,), dtype=torch.float32, device=q_nope.device)
-                            if _is_cublas_ge_129
-                            else zero_allocator.allocate(1)
-                        ),
-                    )
-                    q_nope_out = bmm_fp8(
-                        q_nope_val,
-                        self.w_kc,
-                        q_nope_scale,
-                        self.w_scale,
-                        torch.bfloat16,
-                    )
+                q_nope_out = padded_query
             else:
-                q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+                kv_b_lora = kv_b_lora_correction(self)
+                if _SGLANG_EXPERIMENTAL_LORA_OPTI:
+                    # Fork the kv_b q-correction A-step onto the LoRA side stream to overlap the bmm.
+                    from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
+                        kv_b_lora_q_prepare,
+                    )
 
-            q_nope_out = q_nope_out.transpose(0, 1)
-            if _SGLANG_EXPERIMENTAL_LORA_OPTI:
-                from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
-                    kv_b_lora_q_apply,
-                )
+                    _kvb_q = kv_b_lora_q_prepare(self, q_nope)
+                elif kv_b_lora == "v2":
+                    from sglang.srt.lora.dense import mla_correction
 
-                q_nope_out = kv_b_lora_q_apply(self, q_nope, q_nope_out, _kvb_q)
-            elif kv_b_lora == "v2":
-                q_nope_out = mla_correction.apply_correction(_kvb_q, q_nope_out)
-            elif kv_b_lora == "legacy":
-                from sglang.srt.lora import deepseek_mla_correction
+                    _kvb_q = mla_correction.prepare_q_correction(self, q_nope)
 
-                q_nope_out = deepseek_mla_correction.apply_q_correction(
-                    self, q_nope, q_nope_out
-                )
+                if self.use_deep_gemm_bmm:
+                    (
+                        q_nope_val,
+                        q_nope_scale,
+                        masked_m,
+                        expected_m,
+                        aligned_m,
+                    ) = per_token_group_quant_mla_deep_gemm_masked_fp8(
+                        q_nope.transpose(0, 1)
+                    )
+                    q_nope_out = q_nope.new_empty(
+                        (self.num_local_heads, aligned_m, self.kv_lora_rank)
+                    )
+                    deep_gemm_wrapper.grouped_gemm_nt_f8f8bf16_masked(
+                        (q_nope_val, q_nope_scale),
+                        (self.w_kc, self.w_scale_k),
+                        q_nope_out,
+                        masked_m,
+                        expected_m,
+                    )
+                    q_nope_out = q_nope_out[:, :expected_m, :]
+                elif self.w_kc.dtype == torch.float8_e4m3fn and not _is_sail:
+                    if _is_cpu:
+                        q_nope_out = torch.bmm(
+                            q_nope.to(torch.bfloat16).transpose(0, 1),
+                            self.w_kc.to(torch.bfloat16) * self.w_scale,
+                        )
+                    else:
+                        # fix bmm_fp8 error under cublas12.9 caused by bumpallocator, detail in pr#11612
+                        q_nope_val, q_nope_scale = per_tensor_quant_mla_fp8(
+                            q_nope.transpose(0, 1),
+                            (
+                                torch.zeros((1,), dtype=torch.float32, device=q_nope.device)
+                                if _is_cublas_ge_129
+                                else zero_allocator.allocate(1)
+                            ),
+                        )
+                        q_nope_out = bmm_fp8(
+                            q_nope_val,
+                            self.w_kc,
+                            q_nope_scale,
+                            self.w_scale,
+                            torch.bfloat16,
+                        )
+                else:
+                    q_nope_out = torch.bmm(q_nope.transpose(0, 1), self.w_kc)
+
+                q_nope_out = q_nope_out.transpose(0, 1)
+                if _SGLANG_EXPERIMENTAL_LORA_OPTI:
+                    from sglang.srt.lora.trtllm_lora_temp.deepseek_mla_correction import (
+                        kv_b_lora_q_apply,
+                    )
+
+                    q_nope_out = kv_b_lora_q_apply(self, q_nope, q_nope_out, _kvb_q)
+                elif kv_b_lora == "v2":
+                    q_nope_out = mla_correction.apply_correction(_kvb_q, q_nope_out)
+                elif kv_b_lora == "legacy":
+                    from sglang.srt.lora import deepseek_mla_correction
+
+                    q_nope_out = deepseek_mla_correction.apply_q_correction(
+                        self, q_nope, q_nope_out
+                    )
 
         fuse_rope_for_trtllm_mla = self._fuse_rope_for_trtllm_mla(forward_batch)
-        if (
+        if locals().get("padded_query") is not None:
+            k_pe = self.rotary_emb.forward_into(
+                positions,
+                q_pe,
+                k_pe,
+                query_out=padded_query[:, : self.num_local_heads, self.kv_lora_rank :],
+            )
+            if get_attn_backend().loop_padded_query_is_split(forward_batch):
+                q_nope_out = padded_query[..., : self.kv_lora_rank]
+                q_pe = padded_query[..., self.kv_lora_rank :]
+            else:
+                q_pe = None
+        elif (
             self.rotary_emb is not None
             and not fuse_rope_for_trtllm_mla
             # Already applied at the q-prep/indexer overlap fork.
@@ -1274,6 +1349,8 @@ class DeepseekMLAForwardMixin:
         Check if we should skip rope and do fused rope+quantize for TRTLLM MLA decode in fp8_e4m3 path.
         """
         if self.rotary_emb is None:
+            return False
+        if isinstance(self.rotary_emb, MRotaryEmbedding):
             return False
         if self.current_attention_backend == "dsa":
             return (

@@ -768,6 +768,16 @@ class DeepseekV2WeightLoaderMixin:
                 )
             else:
                 w = self_attn.kv_b_proj.weight
+                expected_out = self_attn.num_local_heads * (
+                    self_attn.qk_nope_head_dim + self_attn.v_head_dim
+                )
+                expected_in = self_attn.kv_lora_rank
+                if (
+                    w.ndim == 2
+                    and expected_out != expected_in
+                    and w.shape == (expected_in, expected_out)
+                ):
+                    w = w.t()
 
             # NOTE(HandH1998): Since `bmm_fp8` only supports per-tensor scale, we have to requantize `self_attn.kv_b_proj`.
             # This may affect the accuracy of fp8 model.
@@ -851,10 +861,10 @@ class DeepseekV2WeightLoaderMixin:
                     else:
                         weight = w
                         weight_scale = self_attn.kv_b_proj.weight_scale
-                        # Per-channel scale is 1D [out]; reshape to [out, 1] so it
+                        # Per-channel scale has length [out]; reshape to [out, 1] so it
                         # broadcasts correctly against weight [out, in].
-                        if weight_scale.dim() == 1:
-                            weight_scale = weight_scale.view(-1, 1)
+                        if weight_scale.numel() == w.shape[0]:
+                            weight_scale = weight_scale.reshape(-1, 1)
 
                     if _is_sail:
                         # dequant channel-wise fp8 to bf16
@@ -877,9 +887,10 @@ class DeepseekV2WeightLoaderMixin:
                     )
                 else:
                     # channel-wise int8 need it
-                    w = w.to(torch.bfloat16) * self_attn.kv_b_proj.weight_scale.to(
-                        torch.bfloat16
-                    )
+                    weight_scale = self_attn.kv_b_proj.weight_scale
+                    if weight_scale.numel() == w.shape[0]:
+                        weight_scale = weight_scale.reshape(-1, 1)
+                    w = w.to(torch.bfloat16) * weight_scale.to(torch.bfloat16)
 
             # GLM ships kv_b_proj as bf16, which falls back to torch.bmm. Quantize to
             # per-tensor e4m3fn (not fnuz) to match forward_mla_rocm's dtype gate.

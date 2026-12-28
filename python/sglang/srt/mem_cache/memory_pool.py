@@ -4884,6 +4884,7 @@ def _prefix_valid_mla_write_loc(loc_2d, commit_lens, cache_k_nope):
 
 
 class MLATokenToKVPool(KVCache, MLAKVView):
+    dsa_kv_cache_store_fp4 = False
     # fp8_ds_mla tile scales rounded up to powers of two (Kimi-K3.1)
     kv_scale_ue8m0 = False
     fp8_cast_on_write = False

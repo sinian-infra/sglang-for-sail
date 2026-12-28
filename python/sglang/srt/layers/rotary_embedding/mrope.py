@@ -10,6 +10,7 @@ import torch
 from sglang.kernels.ops.attention.rotary_triton import (
     triton_ernie45_rope_fused_inplace,
     triton_mrope_fused,
+    triton_mrope_fused_into,
 )
 from sglang.srt.layers.rotary_embedding.base import RotaryEmbedding
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
@@ -25,6 +26,7 @@ from sglang.srt.utils import (
     is_cuda,
     is_hip,
     is_npu,
+    is_sail,
     is_xpu,
     support_triton,
 )
@@ -32,6 +34,7 @@ from sglang.srt.utils import (
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_npu = is_npu()
+_is_sail = is_sail()
 _is_xpu = is_xpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 
@@ -107,6 +110,13 @@ class MRotaryEmbedding(RotaryEmbedding):
                 )
 
         self.register_buffer("axis_map", self._build_axis_map(), persistent=False)
+        if self.axis_map is not None:
+            self.register_buffer("_row_axes", self.axis_map.repeat(2), persistent=False)
+            self.register_buffer(
+                "_row_lanes",
+                torch.arange(self.rotary_dim, device=self.axis_map.device),
+                persistent=False,
+            )
         if self._force_native:
             self._forward_method = self.forward_native
 
@@ -150,7 +160,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos_sin = self.cos_sin_cache[positions]
         last_dim = cos_sin.size()[-1]
         cos, sin = cos_sin.chunk(2, dim=-1)
-        if self.mrope_interleaved:
+        if self.mrope_interleaved_glm:
+            axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+            cos = cos.gather(0, axes).squeeze(0)
+            sin = sin.gather(0, axes).squeeze(0)
+        elif self.mrope_interleaved:
             # Runs in prefill and decode: both halves must support triton.
             prefill_backend, decode_backend = attention_backends()
             if support_triton(prefill_backend) and support_triton(decode_backend):
@@ -201,7 +215,11 @@ class MRotaryEmbedding(RotaryEmbedding):
         cos, sin = cos_sin.chunk(2, dim=-1)
         if positions.ndim == 2:
             assert self.mrope_section
-            if self.mrope_interleaved:
+            if self.mrope_interleaved_glm:
+                axes = self.axis_map.view(1, 1, -1).expand(1, positions.shape[-1], -1)
+                cos = cos.gather(0, axes).squeeze(0)
+                sin = sin.gather(0, axes).squeeze(0)
+            elif self.mrope_interleaved:
                 cos = apply_interleaved_rope(cos, self.mrope_section)
                 sin = apply_interleaved_rope(sin, self.mrope_section)
             else:
@@ -252,6 +270,18 @@ class MRotaryEmbedding(RotaryEmbedding):
             return query, key
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
+    def _can_use_1d_triton(self, positions: torch.Tensor, num_tokens: int) -> bool:
+        return (
+            bool(self.mrope_section)
+            and len(self.mrope_section) == 3
+            and self.rotary_dim == self.head_size
+            and self.head_size > 0
+            and (self.head_size & (self.head_size - 1)) == 0
+            and positions.ndim == 1
+            and positions.is_contiguous()
+            and positions.shape[0] == num_tokens
+        )
+
     def forward_cuda(
         self,
         positions: torch.Tensor,
@@ -265,6 +295,25 @@ class MRotaryEmbedding(RotaryEmbedding):
         self._match_cos_sin_cache_dtype(query)
         if positions.ndim == 2 and self.mrope_section:
             return self.forward_triton(positions, query, key)
+        if (
+            (_is_hip or _is_cuda or _is_sail)
+            and fused_set_kv_buffer_arg is None
+            and self._can_use_1d_triton(positions, query.shape[0])
+            and query.ndim == key.ndim
+            and key.shape[0] == query.shape[0]
+            and query.stride(-1) == 1
+            and key.stride(-1) == 1
+            and (
+                (query.ndim == 2 and query.is_contiguous() and key.is_contiguous())
+                or (
+                    (_is_cuda or _is_sail)
+                    and query.ndim == 3
+                    and query.shape[-1] == self.head_size
+                    and key.shape[-1] == self.head_size
+                )
+            )
+        ):
+            return self.forward_triton(positions.unsqueeze(0).expand(3, -1), query, key)
         return self.forward_native(positions, query, key, fused_set_kv_buffer_arg)
 
     def forward_triton(
@@ -275,6 +324,33 @@ class MRotaryEmbedding(RotaryEmbedding):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
         self._match_cos_sin_cache_dtype(query)
+        if query.ndim == key.ndim == 3 and query.stride(-1) == key.stride(-1) == 1:
+            query_out, key_out = (
+                t
+                if t.is_contiguous()
+                else torch.empty(t.shape, dtype=t.dtype, device=t.device)
+                for t in (query, key)
+            )
+            triton_mrope_fused_into(
+                query,
+                key,
+                query_out,
+                key_out,
+                self.cos_sin_cache,
+                positions,
+                self.mrope_section,
+                self.rotary_dim,
+                self.mrope_interleaved,
+                self.mrope_interleaved_glm,
+                self.is_neox_style,
+                self._legacy_axis_map,
+            )
+            return query_out, key_out
+        query_shape, key_shape = query.shape, key.shape
+        if query.ndim > 2:
+            query = query.contiguous().view(query_shape[0], -1)
+        if key.ndim > 2:
+            key = key.contiguous().view(key_shape[0], -1)
         triton_mrope_fused(
             query,
             key,
@@ -288,7 +364,100 @@ class MRotaryEmbedding(RotaryEmbedding):
             self.is_neox_style,
             self._legacy_axis_map,
         )
-        return query, key
+        return query.view(query_shape), key.view(key_shape)
+
+    def forward_into(
+        self,
+        positions: torch.Tensor,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        query_out: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rotate ``[tokens, heads, head_size]`` q into ``query_out`` and return k."""
+        use_triton_2d = (
+            (_is_cuda or _is_sail)
+            and positions.ndim == 2
+            and self.mrope_section
+            and query.numel()
+        )
+        use_triton_1d = (
+            (_is_cuda or _is_sail)
+            and query.numel()
+            and self._can_use_1d_triton(positions, query.shape[0])
+            and key.shape[0] == query.shape[0]
+            and query.ndim == key.ndim == query_out.ndim == 3
+            and query.shape[-1] == self.head_size
+            and key.shape[-1] == self.head_size
+            and query_out.shape == query.shape
+            and {t.stride(-1) for t in (query, key, query_out)} == {1}
+        )
+        if use_triton_2d or use_triton_1d:
+            pos_2d = (
+                positions.unsqueeze(0).expand(3, -1) if use_triton_1d else positions
+            )
+            self._match_cos_sin_cache_dtype(query)
+            key_out = torch.empty(key.shape, dtype=key.dtype, device=key.device)
+            triton_mrope_fused_into(
+                query,
+                key,
+                query_out,
+                key_out,
+                self.cos_sin_cache,
+                pos_2d,
+                self.mrope_section,
+                self.rotary_dim,
+                self.mrope_interleaved,
+                self.mrope_interleaved_glm,
+                self.is_neox_style,
+                self._legacy_axis_map,
+            )
+            return key_out
+        query, key = self(positions, query, key)
+        query_out.copy_(query)
+        return key
+
+    def forward_single_triton(
+        self,
+        positions: torch.Tensor,
+        x: torch.Tensor,
+    ) -> torch.Tensor:
+        """Rotate a single ``[tokens, heads, head_size]`` tensor via ``triton_mrope_fused_into``."""
+        assert self.mrope_section
+        if x.shape[0] == 0:
+            return torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        self._match_cos_sin_cache_dtype(x)
+        empty = torch.empty(
+            (x.shape[0], 0, self.head_size), dtype=x.dtype, device=x.device
+        )
+        if (
+            self.rotary_dim != self.head_size
+            or x.ndim != 3
+            or x.shape[-1] != self.head_size
+            or x.stride(-1) != 1
+            or (
+                positions.ndim == 1
+                and not self._can_use_1d_triton(positions, x.shape[0])
+            )
+        ):
+            return self.forward_native(positions, x, empty)[0]
+        if positions.ndim == 1:
+            positions = positions.unsqueeze(0).expand(3, -1)
+        x_out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
+        triton_mrope_fused_into(
+            x,
+            empty,
+            x_out,
+            empty,
+            self.cos_sin_cache,
+            positions,
+            self.mrope_section,
+            self.rotary_dim,
+            self.mrope_interleaved,
+            self.mrope_interleaved_glm,
+            self.is_neox_style,
+            self._legacy_axis_map,
+        )
+        return x_out
 
     def forward_npu(
         self,

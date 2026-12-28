@@ -31,6 +31,11 @@ try:
 except ImportError:
     Glm5NextForConditionalGeneration = None
 
+try:
+    from sglang.srt.models.glm_loop import GlmLoopForConditionalGeneration
+except ImportError:
+    GlmLoopForConditionalGeneration = None
+
 GLM_VIDEO_DEFAULT_FPS = 2.0
 GLM_VIDEO_DEFAULT_MAX_FRAMES = 2048
 GLM_VIDEO_PATCH_SIZE = 14
@@ -514,6 +519,7 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
             Glm4vForConditionalGeneration,
             Glm4vMoeForConditionalGeneration,
             Glm5NextForConditionalGeneration,
+            GlmLoopForConditionalGeneration,
             GlmOcrForConditionalGeneration,
         ]
         if m is not None
@@ -585,23 +591,33 @@ class Glm4vImageProcessor(SGLangBaseProcessor):
         return [offset for offset in all_offsets if not is_video_offset(offset)]
 
     def compute_mrope_positions(self, input_ids, mm_items):
-        image_grid_thw = None
-        video_grid_thw = None
+        image_grids = []
+        video_grids = []
         for item in mm_items:
-            if "image_grid_thw" in item.model_specific_data:
-                image_grid_thw = item.model_specific_data["image_grid_thw"]
-            if "video_grid_thw" in item.model_specific_data:
-                video_grid_thw = item.model_specific_data["video_grid_thw"]
-
-        import torch
+            image_grid = item.model_specific_data.get("image_grid_thw")
+            video_grid = item.model_specific_data.get("video_grid_thw")
+            if image_grid is not None:
+                image_grids.append(
+                    torch.as_tensor(
+                        image_grid,
+                        device=image_grids[0].device if image_grids else None,
+                    )
+                )
+            if video_grid is not None:
+                video_grids.append(
+                    torch.as_tensor(
+                        video_grid,
+                        device=video_grids[0].device if video_grids else None,
+                    )
+                )
 
         input_ids_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
         attention_mask = torch.ones_like(input_ids_tensor)
         mrope_positions, mrope_position_delta = MRotaryEmbedding.get_rope_index_glm4v(
             input_ids=input_ids_tensor,
             hf_config=self.hf_config,
-            image_grid_thw=image_grid_thw,
-            video_grid_thw=video_grid_thw,
+            image_grid_thw=torch.cat(image_grids) if image_grids else None,
+            video_grid_thw=torch.cat(video_grids) if video_grids else None,
             attention_mask=attention_mask,
         )
         return mrope_positions.squeeze(1), mrope_position_delta

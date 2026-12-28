@@ -46,10 +46,16 @@ def handle_ppu_backends(server_args: Any):
     if not envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.is_set():
         envs.SGLANG_DSA_FLASHMLA_BACKEND_DECODE_COMPUTE_FP8.set(False)
     from sglang.srt.arg_groups.model_override_base import model_config_of
+    from sglang.srt.configs.glm_loop import is_glm_loop_config
     from sglang.srt.configs.model_config import is_deepseek_dsa
 
-    if is_deepseek_dsa(model_config_of(server_args).hf_config):
-        if cfg.dsa_decode_backend is None:
+    hf_config = model_config_of(server_args).hf_config
+    is_multi_cycle_glm_loop = (
+        is_glm_loop_config(hf_config)
+        and getattr(getattr(hf_config, "text_config", hf_config), "loop_cycles", 1) > 1
+    )
+    if is_deepseek_dsa(hf_config):
+        if cfg.dsa_decode_backend is None and not is_multi_cycle_glm_loop:
             declare_resolution(
                 server_args,
                 "_handle_ppu_backends",

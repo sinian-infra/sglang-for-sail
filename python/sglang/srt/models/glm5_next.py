@@ -17,7 +17,7 @@ from sglang.srt.batch_overlap.two_batch_overlap import (
     model_forward_stages,
 )
 from sglang.srt.configs.glm5_next import Glm5NextConfig, Glm5NextTextConfig
-from sglang.srt.configs.model_config import is_deepseek_dsa
+from sglang.srt.configs.model_config import dsa_layer_skips_topk, is_deepseek_dsa
 from sglang.srt.distributed.utils import divide
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import (
@@ -95,6 +95,7 @@ from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
 )
 from sglang.srt.models.deepseek_common.deepseek_weight_loader import (
     DeepseekV2WeightLoaderMixin,
+    _load_fused_indexer_wk,
 )
 from sglang.srt.models.deepseek_common.utils import (
     _device_sm,
@@ -155,10 +156,11 @@ _KDA_FUSED_DECODE_MAX_BLOCKS_SM90 = 2048
 
 
 @torch.compile
-def swiglu_clamped(y: torch.Tensor, limit: float):
+def swiglu_clamped(y: torch.Tensor, limit: Optional[float]):
     gate, up = torch.chunk(y, 2, dim=-1)
-    gate = torch.clamp(gate, max=limit)
-    up = torch.clamp(up, min=-limit, max=limit)
+    if limit is not None:
+        gate = torch.clamp(gate, max=limit)
+        up = torch.clamp(up, min=-limit, max=limit)
     return F.silu(gate) * up
 
 
@@ -167,7 +169,7 @@ class Glm5NextVisionMLP(GlmOcrVisionMLP):
         self,
         in_features: int,
         hidden_features: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
         bias: bool = False,
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
@@ -195,7 +197,7 @@ class Glm5NextVisionPatchMerger(GlmOcrVisionPatchMerger):
         self,
         d_model: int,
         context_dim: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
         quant_config: Optional[QuantizationConfig] = None,
         bias: bool = False,
         prefix: str = "",
@@ -226,7 +228,7 @@ class Glm5NextVisionBlock(GlmOcrVisionBlock):
         dim: int,
         intermediate_dim: int,
         num_heads: int,
-        swiglu_limit: float,
+        swiglu_limit: Optional[float],
         quant_config: Optional[QuantizationConfig] = None,
         prefix: str = "",
         attn_qkv_bias: bool = True,
@@ -809,7 +811,9 @@ class Glm5NextDecoderLayer(nn.Module):
                 prefix=add_prefix("self_attn", prefix),
                 alt_stream=alt_stream,
                 is_nextn=is_nextn,
-                skip_rope=True,
+                # A NoPE checkpoint rotates nothing in MLA; one that carries a
+                # rope split applies it here.
+                skip_rope=config.qk_rope_head_dim == 0,
             )
 
         if config.q_lora_rank is None and envs.SGLANG_USE_AG_AFTER_QLORA.get():
@@ -1025,6 +1029,13 @@ class Glm5NextDecoderLayer(nn.Module):
             and layer_id % config.moe_layer_freq == 0
         )
 
+    @staticmethod
+    def _shares_storage(*, a: torch.Tensor, b: Optional[torch.Tensor]) -> bool:
+        return (
+            isinstance(b, torch.Tensor)
+            and a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr()
+        )
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -1065,7 +1076,13 @@ class Glm5NextDecoderLayer(nn.Module):
             isinstance(self.mlp, Glm5NextMoE)
             and not self.mlp.experts.moe_runner_config.inplace
             and not torch.compiler.is_compiling()
+            and isinstance(hidden_states_orig, torch.Tensor)
             and hidden_states_orig.shape[0] == hidden_states.shape[0]
+            # GLM LoopLM's region entry writes its input as the residual; when the add+norm
+            # updated it in place, the MoE output must not reuse that storage.
+            and not self._shares_storage(
+                a=hidden_states_orig, b=forward_batch.residual_stream.residual
+            )
         ):
             from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
 
@@ -1121,15 +1138,10 @@ class Glm5NextModel(nn.Module):
 
         self.layers, self.start_layer, self.end_layer = make_pp_layers(
             config.num_hidden_layers,
-            lambda idx, prefix: Glm5NextDecoderLayer(
-                config=config,
-                layer_id=idx,
-                quant_config=quant_config,
-                prefix=prefix,
-                alt_stream=self.alt_stream,
-            ),
+            lambda idx, prefix: self._build_layer(idx, prefix, quant_config),
             prefix=add_prefix("layers", prefix),
             stage_facts=lambda idx: Glm5NextDecoderLayer.stage_facts(config, idx),
+            layer_range=self.pipeline_layer_range(),
         )
         if self.pp_group.is_last_rank:
             self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -1189,8 +1201,24 @@ class Glm5NextModel(nn.Module):
         else:
             self.enable_a2a_moe = False
 
+    def pipeline_layer_range(self):
+        return None
+
+    def receive_pipeline_input(self, proxy, forward_batch):
+        return self.layers[self.start_layer].attn_boundary.from_pp(proxy, forward_batch)
+
     def get_input_embeddings(self) -> torch.Tensor:
         return self.embed_tokens
+
+    def _build_layer(self, idx: int, prefix: str, quant_config) -> nn.Module:
+        """One decoder layer; the extension point a repeated-layer model takes."""
+        return Glm5NextDecoderLayer(
+            config=self.config,
+            layer_id=idx,
+            quant_config=quant_config,
+            prefix=prefix,
+            alt_stream=self.alt_stream,
+        )
 
     def _prepare_aux_hidden_state(self, aux_hidden_state: torch.Tensor) -> torch.Tensor:
         if self.dflash_capture and self.config.mhc:
@@ -1214,9 +1242,7 @@ class Glm5NextModel(nn.Module):
             residual_batch.start(forward_batch)
         else:
             assert pp_proxy_tensors is not None
-            hidden_states = self.layers[self.start_layer].attn_boundary.from_pp(
-                pp_proxy_tensors, forward_batch
-            )
+            hidden_states = self.receive_pipeline_input(pp_proxy_tensors, forward_batch)
         device = hidden_states.device
         zero_allocator = BumpAllocator(
             buffer_size=total_num_layers * 2 * (2 if forward_batch.can_run_tbo else 1),
@@ -1250,7 +1276,11 @@ class Glm5NextModel(nn.Module):
             elif self.first_k_dense_replace < normal_start_layer:
                 normal_end_layer = normal_start_layer = 0
         aux_hidden_states = AuxHiddenStateList()
-        topk_indices = None
+        topk_indices = (
+            pp_proxy_tensors.tensors.get("topk_indices")
+            if pp_proxy_tensors is not None
+            else None
+        )
         for i in range(normal_start_layer, normal_end_layer):
             # NOTE: torch dynamo does not support graph break in context manager
             ctx = (
@@ -1293,7 +1323,14 @@ class Glm5NextModel(nn.Module):
             )
 
         if not self.pp_group.is_last_rank:
-            return residual_batch.to_pp(hidden_states, forward_batch)
+            proxy = residual_batch.to_pp(hidden_states, forward_batch)
+            if (
+                topk_indices is not None
+                and is_deepseek_dsa(self.config)
+                and dsa_layer_skips_topk(self.config, self.end_layer)
+            ):
+                proxy.tensors["topk_indices"] = topk_indices
+            return proxy
         else:
             hidden_states = residual_batch.complete_output(hidden_states, forward_batch)
             if not forward_batch.forward_mode.is_idle():
@@ -1369,6 +1406,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
 
         self.pp_group = get_parallel().pp_group
+        # Images are embedded on the first pipeline stage only.
+        self.builds_visual = not self.language_only and self.pp_group.is_first_rank
         self.config = text_config
         self.quant_config = quant_config
         self.register_modelslim_projection_aliases(quant_config)
@@ -1382,8 +1421,8 @@ class Glm5NextForConditionalGeneration(nn.Module):
             self.num_fused_shared_experts = get_num_fused_shared_experts()
             if self.num_fused_shared_experts:
                 log_info_on_rank0(logger, "Shared experts fusion optimization enabled.")
-            self.model = Glm5NextModel(
-                text_config, quant_config, prefix=add_prefix("model", prefix)
+            self.model = self._build_model(
+                text_config, quant_config, add_prefix("model", prefix)
             )
             if self.pp_group.is_last_rank:
                 if self.pp_group.world_size == 1 and text_config.tie_word_embeddings:
@@ -1422,7 +1461,7 @@ class Glm5NextForConditionalGeneration(nn.Module):
 
         self.use_data_parallel = get_mm().mm_enable_dp_encoder
         self.visual = None
-        if not self.language_only:
+        if self.builds_visual:
             self.visual = Glm5NextVisionModel(
                 config.vision_config,
                 quant_config=quant_config,
@@ -1439,6 +1478,10 @@ class Glm5NextForConditionalGeneration(nn.Module):
                 "get_input_embeddings() is not available in encoder-only mode"
             )
         return self.model.embed_tokens
+
+    def _build_model(self, text_config, quant_config, prefix: str) -> nn.Module:
+        """The backbone; the extension point a repeated-layer model takes."""
+        return Glm5NextModel(text_config, quant_config, prefix=prefix)
 
     @property
     def routed_experts_weights_of_layer(self):
@@ -1736,6 +1779,9 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if self.is_mrope_enabled
             else forward_batch.positions
         )
+        if not self.pp_group.is_first_rank:
+            # The residual stream arrives from the previous stage, not an embedding.
+            return None, positions, kwargs
         if input_embeds is None or forward_batch.contains_mm_inputs():
             input_embeds = prepare_mm_inputs(
                 forward_batch.input_ids,
@@ -1872,11 +1918,12 @@ class Glm5NextForConditionalGeneration(nn.Module):
         )
 
         weight_names = []
+        pending_indexer_wk = {}
         for name, loaded_weight in weights:
             is_visual_weight = "visual" in name
             if getattr(self, "encoder_only", False) and not is_visual_weight:
                 continue
-            if getattr(self, "language_only", False) and is_visual_weight:
+            if is_visual_weight and not self.builds_visual:
                 continue
 
             if "language_model." in name:
@@ -1927,6 +1974,16 @@ class Glm5NextForConditionalGeneration(nn.Module):
             if "rotary_emb.inv_freq" in name:
                 continue
             if "hc_head" in name:
+                continue
+            if (
+                ".indexer.wk." in name or ".indexer.weights_proj." in name
+            ) and _load_fused_indexer_wk(
+                name,
+                loaded_weight,
+                params_dict,
+                pending_indexer_wk,
+                self.quant_config,
+            ):
                 continue
             for param_name, weight_name, shard_id in stacked_params_mapping:
                 if weight_name not in name:
@@ -2044,6 +2101,11 @@ class Glm5NextForConditionalGeneration(nn.Module):
                     weight_loader(param, loaded_weight)
 
         int8_validator.finish()
+        if pending_indexer_wk:
+            raise ValueError(
+                "Incomplete DSA indexer wk weights: "
+                + ", ".join(sorted(pending_indexer_wk)[:6])
+            )
 
         # Weight-loading unit tests run this unbound on a stand-in with no decoder stack.
         if not is_nextn and isinstance(self, Glm5NextForConditionalGeneration):

@@ -82,6 +82,7 @@ class InterleaveCPBCGInput(PrefillCPBCGInput):
     # path.
     _SUPPORTED_ARCHITECTURES = (
         "Glm5NextForConditionalGeneration",
+        "GlmLoopForConditionalGeneration",
         "GlmMoeDsaForCausalLM",
         "KimiK31ForConditionalGeneration",
     )

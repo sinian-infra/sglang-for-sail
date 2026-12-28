@@ -29,6 +29,7 @@ _TRITON_KERNELS = [
     ("extend_attention", "build_unified_kv_indices"),
     ("prefill_attention", "context_attention_fwd"),
     ("merge_state", "merge_state_triton"),
+    ("merge_state", "merge_attn_banks"),
     ("suffix_attention_merge", "merge_suffix_attention_in_place"),
     ("metadata", "get_num_kv_splits_triton"),
     ("metadata", "prepare_swa_spec_page_table_triton"),
@@ -361,6 +362,7 @@ for _mod, _fn in [
     ("fused_qk_norm_rope_store", "fused_qk_norm_rope_swa_store"),
     ("fused_qk_rmsnorm_rope_gate", "fused_qk_gemma_rmsnorm_rope_gate"),
     ("rotary_triton", "triton_mrope_fused"),
+    ("rotary_triton", "triton_mrope_fused_into"),
     ("rotary_triton", "triton_ernie45_rope_fused_inplace"),
     ("mrope", "apply_interleaved_rope_triton"),
 ]:
@@ -593,6 +595,15 @@ register_kernel(
     )
 )
 
+register_kernel(
+    KernelSpec(
+        op="attention.glm_loop_sparse_mla_decode",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.glm_loop_sparse_decode:sparse_mla_decode",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 for _fn in (
     "fp4_index_logits_paged",
     "finish_paged_indexer_topk",
@@ -654,6 +665,15 @@ register_kernel(
     )
 )
 # The context-parallel indexer serves only the gfx950 ROCm top-k contract.
+register_kernel(
+    KernelSpec(
+        op="attention.glm_loop_sparse_mla_decode",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.glm_loop_sparse_decode:sparse_mla_decode",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 for _fn in ("score_local_blocks", "select_local_candidates", "merge_candidates"):
     register_kernel(
         KernelSpec(
@@ -794,6 +814,15 @@ register_kernel(
     )
 )
 # DSA prefill indexer top-k (sampled-threshold candidates + top-k), SM100 builds only.
+register_kernel(
+    KernelSpec(
+        op="attention.glm_loop_sparse_mla_decode",
+        backend=KernelBackend.TRITON,
+        target="sglang.kernels.ops.attention.glm_loop_sparse_decode:sparse_mla_decode",
+        capabilities=CUDA_ONLY,
+    )
+)
+
 for _fn in ("fp8_indexer_topk", "fp4_indexer_topk"):
     register_kernel(
         KernelSpec(

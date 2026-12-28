@@ -85,6 +85,7 @@ class SailDeepseekSparseAttnBackend(DeepseekSparseAttnBackend):
         return precomputed
 
     def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        super().init_forward_metadata_in_graph(forward_batch)
         # Reset the scheduler metadata before capture so that its lazy
         # initialization in the first kernel call is recorded into the graph.
         if self.dsa_decode_impl == "flashmla_kv":
@@ -105,6 +106,7 @@ class SailDeepseekSparseAttnMultiStepBackend(DeepseekSparseAttnMultiStepBackend)
         speculative_num_steps: int,
         seed_dsa_topk_from_draft_extend: bool = False,
     ):
+        self.runner_ids = model_runner.runner_ids
         self.topk = topk
         self.speculative_num_steps = speculative_num_steps
         self._sink_pad_cache: dict[tuple[int, int], torch.Tensor] = {}
@@ -117,5 +119,6 @@ class SailDeepseekSparseAttnMultiStepBackend(DeepseekSparseAttnMultiStepBackend)
                     topk=self.topk,
                     speculative_num_steps=self.speculative_num_steps,
                     seed_dsa_topk_from_draft_extend=seed_dsa_topk_from_draft_extend,
+                    is_multistep_draft=True,
                 )
             )
