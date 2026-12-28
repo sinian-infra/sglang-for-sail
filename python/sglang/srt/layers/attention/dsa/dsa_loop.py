@@ -250,6 +250,43 @@ def dequant_selected(
     return rows, torch.where(slots >= 0, local.view_as(slots), -1)
 
 
+@functools.cache
+def _sail_flashmla_decode_available() -> bool:
+    if not is_sail():
+        return False
+    try:
+        import flash_mla
+    except ImportError:
+        return False
+    return callable(getattr(flash_mla, "flash_mla_with_kvcache", None))
+
+
+def _sail_flashmla_decode_applies(
+    backend,
+    layer: RadixAttention,
+    *,
+    rows: int,
+    kv_dtype: torch.dtype,
+) -> bool:
+    return (
+        is_sail()
+        and kv_dtype == torch.bfloat16
+        and getattr(backend, "kv_cache_dim", 576) == 576
+        and _sail_flashmla_decode_available()
+        and (
+            (
+                layer.tp_q_head_num == FLASHMLA_DECODE_HEADS
+                and 1 <= rows <= SPLIT_DECODE_MAX_ROWS
+            )
+            or (
+                layer.tp_q_head_num == 16
+                and layer.loop_prefix_layer_id is None
+                and 1 <= rows <= 8
+            )
+        )
+    )
+
+
 def flashmla_decode_applies(
     backend,
     layer: RadixAttention,
@@ -259,6 +296,10 @@ def flashmla_decode_applies(
 ) -> bool:
     """Whether the split decode runs FlashMLA's sparse decode kernel on a
     ``kv_dtype`` cache."""
+    if _sail_flashmla_decode_applies(
+        backend, layer, rows=rows, kv_dtype=kv_dtype
+    ):
+        return True
     return rows >= FLASHMLA_DECODE_MIN_ROWS and _flashmla_decode_supported(
         backend, layer, kv_dtype
     )
@@ -1037,11 +1078,15 @@ def _flashmla_split_decode(
     sm_scale: float,
 ) -> torch.Tensor:
     """Read one or both physical KV banks in a single FlashMLA softmax."""
-    from sglang.kernels.ops.attention.flash_mla_interface import flash_mla_with_kvcache
-
     num_rows = q.shape[0]
     q = q[:, : layer.tp_q_head_num].unsqueeze(1)
-    key = (num_rows, slots.shape[-1], extra_kv is not None, kv.dtype)
+    key = (
+        num_rows,
+        layer.tp_q_head_num,
+        slots.shape[-1],
+        0 if extra_slots is None else extra_slots.shape[-1],
+        kv.dtype,
+    )
     schedule = _flashmla_schedule(backend, forward_batch, key)
     expanded_fp4 = False
     if (
@@ -1078,7 +1123,9 @@ def _flashmla_split_decode(
             extra_k_cache=extra_kv.view(-1, 1, 1, extra_kv.shape[-1]),
             extra_indices_in_kvcache=extra_slots.unsqueeze(1),
         )
-    out, _ = flash_mla_with_kvcache(
+    if valid_rows is None:
+        valid_rows = valid_query_rows(forward_batch, num_rows)
+    out, _ = backend._call_flash_mla_with_kvcache(
         q=q,
         k_cache=kv.view(-1, 1, 1, kv.shape[-1]),
         block_table=None,
@@ -1207,17 +1254,24 @@ def _flashmla_schedule(backend, forward_batch: ForwardBatch, key: tuple):
     and bakes in the address. One first built inside a capture is allocated in that
     graph's pool and filled only when the graph replays, so it stays with the forward.
     """
-    from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
-
     persistent = backend.__dict__.setdefault("loop_flashmla_schedules", {})
     if key in persistent:
         return persistent[key]
+    build_meta = (
+        backend._call_get_mla_metadata
+        if hasattr(backend, "_call_get_mla_metadata")
+        else None
+    )
+    if build_meta is None:
+        from sglang.kernels.ops.attention.flash_mla_interface import get_mla_metadata
+
+        build_meta = get_mla_metadata
     if torch.cuda.is_current_stream_capturing():
         captured = forward_batch.__dict__.setdefault("glm_loop_flashmla_schedules", {})
         if key not in captured:
-            captured[key] = get_mla_metadata()[0]
+            captured[key] = build_meta()[0]
         return captured[key]
-    persistent[key] = get_mla_metadata()[0]
+    persistent[key] = build_meta()[0]
     return persistent[key]
 
 

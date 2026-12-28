@@ -86,6 +86,23 @@ _DECODE_CONFIGS = {
 }
 
 
+@functools.lru_cache(maxsize=16)
+def _device_num_sms(device=None) -> int:
+    return torch.cuda.get_device_properties(device).multi_processor_count
+
+
+def _sm89_decode_config(rows: int, num_heads: int, device=None):
+    """SM89 (e.g. 39 SMs on Zhenwu M890), measured across 8..64 local heads and 1..64 rows."""
+    num_sms = _device_num_sms(device)
+    if num_heads >= 32:
+        return 32, 8, 4 * num_sms
+    if num_heads == 16 and rows <= 4:
+        return 16, 8, _TARGET_PROGRAMS
+    if num_heads <= 16 and rows <= 16:
+        return 16, 4, 3 * num_sms
+    return _BLOCK_H, 4, _TARGET_PROGRAMS
+
+
 def _sm107_decode_config(rows: int, num_heads: int):
     """SM107 (212 SMs), measured at 8 / 16 / 32 / 64 local heads and 2..64 rows.
 
@@ -205,6 +222,8 @@ def _decode_config(rows: int, num_heads: int, device=None):
     capability = torch.cuda.get_device_capability(device)
     if capability == (10, 7):
         return _sm107_decode_config(rows, num_heads)
+    if capability == (8, 9):
+        return _sm89_decode_config(rows, num_heads, device=device)
     if capability[0] == 10 and (rows, num_heads) in _DECODE_CONFIGS:
         return _DECODE_CONFIGS[rows, num_heads]
     return _BLOCK_H, 4, _TARGET_PROGRAMS
@@ -752,7 +771,12 @@ def max_workspace_entries(*, rows: int, num_heads: int) -> int:
     block_h, _, target = _decode_config(rows, num_heads)
     head_blocks = triton.cdiv(num_heads, block_h)
     splits = 2 * _splits(rows, head_blocks, 2048, target)
-    return rows * splits * head_blocks * block_h
+    default_hb = triton.cdiv(num_heads, _BLOCK_H)
+    default_splits = 2 * _splits(rows, default_hb, 2048, _TARGET_PROGRAMS)
+    return max(
+        rows * splits * head_blocks * block_h,
+        rows * default_splits * default_hb * _BLOCK_H,
+    )
 
 
 def _slot_stride(kv: torch.Tensor) -> int:
