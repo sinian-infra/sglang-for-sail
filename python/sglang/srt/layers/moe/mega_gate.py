@@ -81,7 +81,6 @@ def _sail_mega_gate_available() -> bool:
 def mega_gate_supported(moe) -> bool:
     if (
         (not _sail_mega_gate_available() if _is_sail else _device_sm // 10 != 10)
-        or moe.config.model_type != "deepseek_v41"
         or moe.topk.enable_waterfill
         or moe.num_fused_shared_experts
         or get_exec().deterministic.enable_deterministic_inference
@@ -114,14 +113,19 @@ def mega_gate_supported(moe) -> bool:
             and moe.topk.topk == top_k
         )
     config = moe.topk.topk_config
+    supported_scoring = (
+        config.scoring_func == "sqrtsoftplus" and config.sqrtsoftplus_log1p
+    ) or (_is_sail and config.scoring_func == "sigmoid")
+    ungrouped_topk = not config.use_grouped_topk or (
+        config.num_expert_group == 1 and config.topk_group == 1
+    )
     return (
-        config.scoring_func == "sqrtsoftplus"
-        and config.sqrtsoftplus_log1p
+        supported_scoring
         and config.renormalize
         and config.num_shared_topk_slots == 0
         and config.top_k == top_k
         and not (top_k == 1 and bias_vl is not None)
-        and not config.use_grouped_topk
+        and ungrouped_topk
         and config.custom_routing_function is None
         and not config.torch_native
     )
@@ -291,6 +295,9 @@ def run_mega_gate(
             if in_buffer
             else None
         ),
+        scoring_func=(
+            "sqrtsoftplus" if moe.is_hash else moe.topk.topk_config.scoring_func
+        ),
     )
     if not moe.is_hash and routing_simulation_enabled():
         top_k = ids.shape[1]
@@ -323,6 +330,7 @@ def run_mega_gate(
         )
     else:
         config = moe.topk.topk_config
+    ids = ids.to(torch.int32)
     ids, weights, recorder_ids = _post_process_topk_ids(
         ids,
         weights,

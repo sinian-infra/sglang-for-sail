@@ -1281,46 +1281,56 @@ class Glm5NextModel(nn.Module):
             if pp_proxy_tensors is not None
             else None
         )
-        for i in range(normal_start_layer, normal_end_layer):
-            # NOTE: torch dynamo does not support graph break in context manager
-            ctx = (
-                nullcontext()
-                if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
-                else get_global_expert_distribution_recorder().with_current_layer(i)
-            )
-            with ctx:
+        from sglang.srt.layers.moe.mega_gate import mega_gate_forward_scope
 
-                def capture_output(aux_hidden_state, *, owned=False):
-                    aux_hidden_state = self._prepare_aux_hidden_state(aux_hidden_state)
-                    owned = owned or (self.dflash_capture and self.config.mhc)
-                    if self.enable_a2a_moe and i > self.first_k_dense_replace:
-                        group = get_parallel().attn_tp_group
-                        aux_hidden_state = group.all_gather(aux_hidden_state, dim=0)
-                        owned = owned or group.world_size > 1
-                    aux_hidden_states.capture(aux_hidden_state, owned=owned)
-
-                layer = self.layers[i]
-                (hidden_states, topk_indices) = layer(
-                    positions,
-                    hidden_states,
-                    forward_batch,
-                    zero_allocator,
-                    gemm_output_zero_allocator,
-                    prev_topk_indices=topk_indices,
-                    capture_output=capture_output
-                    if i in self.layers_to_capture
-                    else None,
+        gate_scope = (
+            nullcontext()
+            if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+            else mega_gate_forward_scope(forward_batch)
+        )
+        with gate_scope:
+            for i in range(normal_start_layer, normal_end_layer):
+                # NOTE: torch dynamo does not support graph break in context manager
+                ctx = (
+                    nullcontext()
+                    if check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+                    else get_global_expert_distribution_recorder().with_current_layer(i)
                 )
+                with ctx:
 
-        if normal_end_layer != self.end_layer:
-            hidden_states = model_forward_stages(
-                layers=self.layers[normal_end_layer : self.end_layer],
-                enable_tbo=True,
-                positions=positions,
-                forward_batch=forward_batch,
-                hidden_states=hidden_states,
-                zero_allocator=zero_allocator,
-            )
+                    def capture_output(aux_hidden_state, *, owned=False):
+                        aux_hidden_state = self._prepare_aux_hidden_state(
+                            aux_hidden_state
+                        )
+                        owned = owned or (self.dflash_capture and self.config.mhc)
+                        if self.enable_a2a_moe and i > self.first_k_dense_replace:
+                            group = get_parallel().attn_tp_group
+                            aux_hidden_state = group.all_gather(aux_hidden_state, dim=0)
+                            owned = owned or group.world_size > 1
+                        aux_hidden_states.capture(aux_hidden_state, owned=owned)
+
+                    layer = self.layers[i]
+                    (hidden_states, topk_indices) = layer(
+                        positions,
+                        hidden_states,
+                        forward_batch,
+                        zero_allocator,
+                        gemm_output_zero_allocator,
+                        prev_topk_indices=topk_indices,
+                        capture_output=capture_output
+                        if i in self.layers_to_capture
+                        else None,
+                    )
+
+            if normal_end_layer != self.end_layer:
+                hidden_states = model_forward_stages(
+                    layers=self.layers[normal_end_layer : self.end_layer],
+                    enable_tbo=True,
+                    positions=positions,
+                    forward_batch=forward_batch,
+                    hidden_states=hidden_states,
+                    zero_allocator=zero_allocator,
+                )
 
         if not self.pp_group.is_last_rank:
             proxy = residual_batch.to_pp(hidden_states, forward_batch)

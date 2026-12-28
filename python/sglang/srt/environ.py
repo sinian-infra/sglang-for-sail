@@ -1777,12 +1777,13 @@ class Envs:
     # DeepGEMM Mega MoE
     # ===================================================================
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_NUM_MAX_TOKENS_PER_RANK = EnvInt(16384)
-    # Blackwell MegaMoE uses a whole-grid software barrier. Keep a small
-    # residency margin so every cluster can launch beside other streams.
+    # Blackwell and SAIL SM89 MegaMoE use a whole-grid software barrier. Keep a
+    # small residency margin so concurrent streams (e.g. shared-expert GEMMs)
+    # do not stall cross-rank progress.
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_RESERVED_SMS = EnvInt(
-        lambda: 0 if _default_sail() else 2
+        lambda: 3 if _default_sail() else 2
     )
-    SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(False)
+    SGLANG_OPT_DEEPGEMM_MEGA_GATE = EnvBool(_default_sail)
     SGLANG_OPT_DEEPGEMM_MEGA_MOE_LOCALIZE = EnvBool(False)
 
     # ===================================================================
