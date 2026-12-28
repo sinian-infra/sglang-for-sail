@@ -12,7 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least_xy
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 def _jit_region_entry_module(
     has_residual: bool, do_blend: bool, do_gate: bool
 ) -> Module:
-    if not is_cuda_sm_at_least(9):
-        raise RuntimeError("glm_loop_region_entry requires SM90+")
+    if not is_cuda_sm_at_least_xy(8, 9):
+        raise RuntimeError("glm_loop_region_entry requires SM89+")
     params = (has_residual, do_blend, do_gate, is_arch_support_pdl())
     args = make_cpp_args(*params)
     return load_jit(
@@ -46,7 +46,7 @@ def can_use_glm_loop_region_entry(
     """Whether the inputs qualify for the fused CUDA region-entry kernel."""
     if (
         not hidden.is_cuda
-        or not is_cuda_sm_at_least(9, hidden.device)
+        or not is_cuda_sm_at_least_xy(8, 9, hidden.device)
         or hidden.dtype != torch.bfloat16
         or hidden.ndim != 2
         or hidden.shape[0] == 0

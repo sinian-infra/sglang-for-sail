@@ -39,6 +39,15 @@ def is_cuda_sm_at_least(
     return cap is not None and cap[0] >= min_major
 
 
+def is_cuda_sm_at_least_xy(
+    min_major: int,
+    min_minor: int = 0,
+    device: torch.device | int | None = None,
+) -> bool:
+    cap = cuda_device_capability(device)
+    return cap is not None and cap >= (min_major, min_minor)
+
+
 def is_cuda_sm(major: int, device: torch.device | int | None = None) -> bool:
     cap = cuda_device_capability(device)
     return cap is not None and cap[0] == major

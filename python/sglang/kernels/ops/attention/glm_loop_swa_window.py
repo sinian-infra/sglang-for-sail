@@ -12,7 +12,7 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
-from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least
+from sglang.kernels.ops._cuda_arch_guard import is_cuda_sm_at_least_xy
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 def _jit_swa_window_module(
     out_is_i64: bool, has_swa_map: bool, leading_in_range: bool
 ) -> Module:
-    if not is_cuda_sm_at_least(9):
-        raise RuntimeError("glm_loop_swa_window requires SM90+")
+    if not is_cuda_sm_at_least_xy(8, 9):
+        raise RuntimeError("glm_loop_swa_window requires SM89+")
     params = (out_is_i64, has_swa_map, leading_in_range, is_arch_support_pdl())
     args = make_cpp_args(*params)
     return load_jit(
@@ -47,7 +47,7 @@ def can_use_glm_loop_swa_window(
     """Whether inputs qualify for the single-launch SWA window kernel."""
     if (
         not req_to_token.is_cuda
-        or not is_cuda_sm_at_least(9, req_to_token.device)
+        or not is_cuda_sm_at_least_xy(8, 9, req_to_token.device)
         or req_to_token.dtype != torch.int32
         or req_to_token.ndim != 2
         or req_to_token.stride(1) != 1

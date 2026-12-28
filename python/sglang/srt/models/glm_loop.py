@@ -679,12 +679,7 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
         """
         layout, state = self.loop_layout, self.loop_state
         stream = residual_batch.stream_of(forward_batch)
-        mode = forward_batch.forward_mode
-        if (
-            (stream.pending is None or stream.pending.update.is_plain_add)
-            and get_parallel().attn_dp_size == 1
-            and (mode.is_decode_or_idle() or mode.is_target_verify())
-        ):
+        if stream.pending is None or stream.pending.update.is_plain_add:
             from sglang.kernels.ops.elementwise.glm_loop_region_entry import (
                 can_use_glm_loop_region_entry,
                 glm_loop_region_entry,
@@ -707,12 +702,8 @@ class GlmLoopDecoderLayer(Glm5NextDecoderLayer):
             )
             gate_w = gate.weight if gate is not None else None
             gate_b = gate.bias if gate is not None else None
-            if (
-                exported_hidden.shape[0] <= 16
-                and not is_batch_invariant_mode_enabled()
-                and can_use_glm_loop_region_entry(
-                    exported_hidden, residual, cycle_input, beta_in, gate_w, gate_b
-                )
+            if not is_batch_invariant_mode_enabled() and can_use_glm_loop_region_entry(
+                exported_hidden, residual, cycle_input, beta_in, gate_w, gate_b
             ):
                 next_hidden, cycle_input_out, beta_out = glm_loop_region_entry(
                     exported_hidden,
