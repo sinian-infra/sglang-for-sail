@@ -122,6 +122,7 @@ class DSATopKBackend(Enum):
         cu_seqlens_q_topk: torch.Tensor,
         topk: int,
         ks: Optional[torch.Tensor],
+        attn_metadata=None,
     ) -> torch.Tensor:
         """PAGED topk via dsv4's bf16 per-row prefill kernel.
 
@@ -150,19 +151,36 @@ class DSATopKBackend(Enum):
         )
         row_ends = row_starts + seq_lens_topk.to(torch.int32)
 
-        # Expand the per-request page table to per-query rows. Each query block bid
-        # belongs to request r where cu_seqlens_q_topk[r] <= bid < cu_seqlens_q_topk[r+1],
-        # mirroring topk_transform_prefill_kernel's cu_seqlens_q scan.
-        q_ids = torch.arange(num_q, device=device)
-        req_idx = torch.searchsorted(
-            cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
-        )
-        valid_req = req_idx < page_table_size_1.shape[0]
-        req_idx = req_idx.clamp_max(page_table_size_1.shape[0] - 1)
-        row_ends = torch.where(valid_req, row_ends, row_starts)
-        page_table_per_query = page_table_size_1.index_select(
-            0, req_idx.to(torch.long)
-        ).contiguous()
+        # Expand the per-request page table to per-query rows. The kernel accepts
+        # arbitrary row strides {P, 1} and never indexes past logits.shape[1], so
+        # slice to the active column width first, pass page_table_1 directly when
+        # metadata already expanded it 1:1 per query (decode / target_verify /
+        # draft_extend_v2), and use a zero-copy view for single-request extend.
+        pt_narrow = page_table_size_1[:, : logits.shape[1]]
+        if (
+            attn_metadata is not None
+            and getattr(attn_metadata, "page_table_1_is_per_query", False)
+            and page_table_size_1 is attn_metadata.page_table_1
+            and cu_seqlens_q_topk is attn_metadata.cu_seqlens_q
+            and pt_narrow.shape[0] == num_q
+        ):
+            page_table_per_query = pt_narrow
+        elif pt_narrow.shape[0] == 1 and cu_seqlens_q_topk.numel() == 2:
+            valid_req = (
+                torch.arange(num_q, device=device, dtype=cu_seqlens_q_topk.dtype)
+                < cu_seqlens_q_topk[1]
+            )
+            row_ends = torch.where(valid_req, row_ends, row_starts)
+            page_table_per_query = pt_narrow.expand(num_q, -1)
+        else:
+            q_ids = torch.arange(num_q, device=device)
+            req_idx = torch.searchsorted(
+                cu_seqlens_q_topk[1:].contiguous(), q_ids, right=True
+            )
+            valid_req = req_idx < pt_narrow.shape[0]
+            req_idx = req_idx.clamp_max(pt_narrow.shape[0] - 1)
+            row_ends = torch.where(valid_req, row_ends, row_starts)
+            page_table_per_query = pt_narrow.index_select(0, req_idx.to(torch.long))
 
         # Use new_full(-1) so unfilled slots are safe when logits has fewer positions than topk.
         # page_size = 1 (NSA PAGED uses page_table_1); page_bits = 0 so the dsv4
@@ -337,6 +355,7 @@ class DSATopKBackend(Enum):
                         cu_seqlens_q_topk=cu_seqlens_q_topk,
                         topk=topk,
                         ks=row_starts,
+                        attn_metadata=attn_metadata,
                     )
                 return fast_topk_transform_fused(
                     score=logits,

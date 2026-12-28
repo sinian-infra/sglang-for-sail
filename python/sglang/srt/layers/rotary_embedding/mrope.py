@@ -60,6 +60,60 @@ def apply_interleaved_rope(x: torch.Tensor, mrope_section: list) -> torch.Tensor
     return x_t
 
 
+def _as_mrope_3d_view(x: torch.Tensor, head_size: int) -> Optional[torch.Tensor]:
+    if x.stride(-1) != 1:
+        return None
+    if x.ndim == 3 and x.shape[-1] == head_size:
+        return x
+    if x.ndim == 2 and head_size > 0 and x.shape[1] % head_size == 0:
+        return x.unflatten(1, (x.shape[1] // head_size, head_size))
+    return None
+
+
+def _is_non_overlapping_3d(t: torch.Tensor) -> bool:
+    m, h, d = t.shape
+    s0, s1, s2 = t.stride()
+    if s2 != 1:
+        return False
+    if m <= 1 and h <= 1:
+        return True
+    if h <= 1:
+        return s0 >= d
+    if m <= 1:
+        return s1 >= d
+    return (s1 >= d and s0 >= (h - 1) * s1 + d) or (
+        s0 >= d and s1 >= (m - 1) * s0 + d
+    )
+
+
+def _are_disjoint_3d(q: torch.Tensor, k: torch.Tensor) -> bool:
+    if q.numel() == 0 or k.numel() == 0:
+        return True
+    if q.untyped_storage().data_ptr() != k.untyped_storage().data_ptr():
+        return True
+    q_s0, q_s1, _ = q.stride()
+    k_s0, k_s1, _ = k.stride()
+    q_min = q.storage_offset()
+    q_max = q_min + (q.shape[0] - 1) * q_s0 + (q.shape[1] - 1) * q_s1 + q.shape[2]
+    k_min = k.storage_offset()
+    k_max = k_min + (k.shape[0] - 1) * k_s0 + (k.shape[1] - 1) * k_s1 + k.shape[2]
+    if q_max <= k_min or k_max <= q_min:
+        return True
+    if q.shape[0] == k.shape[0] and q_s0 == k_s0 > 0:
+        q_row, q_col = divmod(q_min, q_s0)
+        k_row, k_col = divmod(k_min, k_s0)
+        q_span = (q.shape[1] - 1) * q_s1 + q.shape[2]
+        k_span = (k.shape[1] - 1) * k_s1 + k.shape[2]
+        if (
+            q_row == k_row
+            and q_col + q_span <= q_s0
+            and k_col + k_span <= k_s0
+            and (q_col + q_span <= k_col or k_col + k_span <= q_col)
+        ):
+            return True
+    return False
+
+
 class MRotaryEmbedding(RotaryEmbedding):
     """Rotary Embedding with Multimodal Sections."""
 
@@ -324,6 +378,41 @@ class MRotaryEmbedding(RotaryEmbedding):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         assert self.mrope_section
         self._match_cos_sin_cache_dtype(query)
+        q_3d = _as_mrope_3d_view(query, self.head_size)
+        k_3d = _as_mrope_3d_view(key, self.head_size)
+        if q_3d is not None and k_3d is not None and q_3d.shape[0] == k_3d.shape[0]:
+            q_inplace = _is_non_overlapping_3d(q_3d)
+            k_inplace = _is_non_overlapping_3d(k_3d) and (
+                not q_inplace or _are_disjoint_3d(q_3d, k_3d)
+            )
+            q_out = (
+                q_3d
+                if q_inplace
+                else torch.empty(q_3d.shape, dtype=q_3d.dtype, device=q_3d.device)
+            )
+            k_out = (
+                k_3d
+                if k_inplace
+                else torch.empty(k_3d.shape, dtype=k_3d.dtype, device=k_3d.device)
+            )
+            triton_mrope_fused_into(
+                q_3d,
+                k_3d,
+                q_out,
+                k_out,
+                self.cos_sin_cache,
+                positions,
+                self.mrope_section,
+                self.rotary_dim,
+                self.mrope_interleaved,
+                self.mrope_interleaved_glm,
+                self.is_neox_style,
+                self._legacy_axis_map,
+            )
+            return (
+                query if q_inplace else q_out.view(query.shape),
+                key if k_inplace else k_out.view(key.shape),
+            )
         if query.ndim == key.ndim == 3 and query.stride(-1) == key.stride(-1) == 1:
             query_out, key_out = (
                 t

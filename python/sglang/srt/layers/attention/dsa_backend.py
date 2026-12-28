@@ -519,6 +519,9 @@ class DSAMetadata:
     # Source out_cache_loc tensor for in-graph static-SWA window translation
     # (valid only inside the active CUDA graph capture that produced it).
     window_locs_src: Optional[torch.Tensor] = None
+    # True when page_table_1 already has one row per query row (1:1 with
+    # cu_seqlens_q = arange(0, num_q + 1)), i.e. decode / target_verify / draft_extend_v2.
+    page_table_1_is_per_query: bool = False
 
 
 @torch.compile
@@ -2520,6 +2523,11 @@ class DeepseekSparseAttnBackend(
             seq_lens_sum=forward_batch.seq_lens_sum,
             page_table_1=page_table,
             page_table_1_flattened=page_table_1_flattened,
+            page_table_1_is_per_query=(
+                forward_batch.forward_mode.is_decode_or_idle()
+                or forward_batch.forward_mode.is_target_verify()
+                or forward_batch.forward_mode.is_draft_extend_v2()
+            ),
             flashmla_metadata=(
                 self._compute_flashmla_metadata(
                     cache_seqlens=dsa_cache_seqlens_int32,
@@ -2981,6 +2989,11 @@ class DeepseekSparseAttnBackend(
             cu_seqlens_q=cu_seqlens_q,
             cu_seqlens_k=cu_seqlens_k,
             page_table_1=page_table_1,
+            page_table_1_is_per_query=(
+                forward_mode.is_decode_or_idle()
+                or forward_mode.is_target_verify()
+                or forward_mode.is_draft_extend_v2()
+            ),
             flashmla_metadata=flashmla_metadata,
             paged_mqa_schedule_metadata=paged_mqa_schedule_metadata,
             paged_mqa_ctx_lens_2d=paged_mqa_ctx_lens_2d,

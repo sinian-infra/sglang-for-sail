@@ -144,8 +144,8 @@ struct RegisterTopKSmemPF {
 constexpr size_t kRadixBF16Smem = 2 * 8192 * sizeof(int32_t);
 constexpr size_t kRegisterBF16Smem = sizeof(RegisterTopKSmemPF) > kRadixBF16Smem ? sizeof(RegisterTopKSmemPF)
                                                                                  : kRadixBF16Smem;
-constexpr size_t kStreamingBF16Smem = sizeof(PrefillBF16Smem) > kRadixBF16Smem ? sizeof(PrefillBF16Smem)
-                                                                               : kRadixBF16Smem;
+constexpr size_t kStreamingBF16Smem = sizeof(PrefillBF16Smem) > kRegisterBF16Smem ? sizeof(PrefillBF16Smem)
+                                                                                  : kRegisterBF16Smem;
 
 // ============================================================
 // Helpers
@@ -1164,6 +1164,18 @@ __global__ __launch_bounds__(prefill_bf16::kBlockSize, 1) void topk_prefill_bf16
     naive_transform_bf16(page_ptr, page_indices_ptr, raw_indices_ptr, length, params.page_bits);
     return;
   }
+  if (length <= kMax1PassLength) {
+    register_topk_bf16_pf<false>(scores_raw, s_topk_indices, length, smem_raw);
+    __syncthreads();
+    register_transform_bf16(params, s_topk_indices, page_indices_ptr, raw_indices_ptr, page_ptr);
+    return;
+  }
+  if (length <= kMax2PassLength) {
+    register_topk_bf16_pf<true>(scores_raw, s_topk_indices, length, smem_raw);
+    __syncthreads();
+    register_transform_bf16(params, s_topk_indices, page_indices_ptr, raw_indices_ptr, page_ptr);
+    return;
+  }
 
   // `score_stride` and `row_start` are plain token counts, so the row base can
   // land on any 2B boundary while cp.async / uint4 need 16B. Align the base down
@@ -1201,12 +1213,13 @@ struct TopKPrefillBF16Kernel {
       const tvm::ffi::Optional<tvm::ffi::TensorView> raw_indices) {
     using namespace host;
     auto B = SymbolicSize{"batch_size"};
+    auto N = SymbolicSize{"num_cols"};
     auto S = SymbolicSize{"score_stride"};
     auto P = SymbolicSize{"page_table_stride"};
     auto device_ = SymbolicDevice{};
     device_.set_options<kDLCUDA>();
 
-    TensorMatcher({B, -1}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
+    TensorMatcher({B, N}).with_strides({S, 1}).with_dtype<bf16_t>().with_device(device_).verify(scores);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_starts);
     TensorMatcher({B}).with_dtype<int32_t>().with_device(device_).verify(row_ends);
     TensorMatcher({B, -1}).with_strides({P, 1}).with_dtype<int32_t>().with_device(device_).verify(page_table);
@@ -1235,10 +1248,10 @@ struct TopKPrefillBF16Kernel {
     };
 
     // Host-side smem routing based on max possible per-row length.
-    // The score tensor's second dim (score_stride S) is an upper bound on
-    // (row_ends[i] - row_starts[i]), so we can safely pick the kernel with
-    // the minimal smem footprint.
-    const auto max_seq_len = static_cast<uint32_t>(S.unwrap());
+    // The score tensor's column width N (<= score_stride S on sliced graph buffers)
+    // is an upper bound on (row_ends[i] - row_starts[i]), so we can safely pick
+    // the register kernel whenever N <= kMax2PassLength.
+    const auto max_seq_len = static_cast<uint32_t>(N.unwrap());
 
     if (max_seq_len <= prefill_bf16::kMax2PassLength) {
       // Short/medium sequences: register kernel only needs RegisterTopKSmemPF.
