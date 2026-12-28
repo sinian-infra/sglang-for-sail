@@ -2002,7 +2002,7 @@ def _merge_banks(
     ``[rows, num_heads, dim]``; ``lse * lse_scale`` must be natural-log.
 
     Padding rows read slot 0 in both banks and their logits are dropped.
-    Caller-supplied ``out`` is supported on SM100+ only.
+    Caller-supplied ``out`` is supported on SM100+ and SAIL.
     """
     from sglang.kernels.ops.attention.merge_state import merge_attn_banks
     from sglang.srt.layers.attention.merge_state import merge_state
@@ -2010,7 +2010,7 @@ def _merge_banks(
     (prefix_out, prefix_lse), (current_out, current_lse) = prefix, current
     prefix_out, current_out = prefix_out[:, :num_heads], current_out[:, :num_heads]
     prefix_lse, current_lse = prefix_lse[:, :num_heads], current_lse[:, :num_heads]
-    if backend.device_sm_major >= 10:
+    if backend.device_sm_major >= 10 or is_sail():
         return merge_attn_banks(
             prefix_out,
             prefix_lse,

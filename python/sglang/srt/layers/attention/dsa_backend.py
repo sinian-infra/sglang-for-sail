@@ -4395,6 +4395,23 @@ class DeepseekSparseAttnBackend(
         )
         return o  # type: ignore
 
+    def _sail_native_small_heads_supported(
+        self,
+        num_heads: int,
+        head_dim: int,
+        v_head_dim: int,
+        q_dtype: torch.dtype,
+        kv_dtype: torch.dtype,
+    ) -> bool:
+        return (
+            _is_sail
+            and 1 <= num_heads <= 16
+            and head_dim == 576
+            and v_head_dim == 512
+            and q_dtype == torch.bfloat16
+            and kv_dtype == torch.bfloat16
+        )
+
     def _forward_flashmla_sparse(
         self,
         q_all: Optional[torch.Tensor],
@@ -4439,7 +4456,11 @@ class DeepseekSparseAttnBackend(
             if use_small_heads
             else flashmla_sparse_query_heads(num_heads, self.device_sm_major)
         )
-        if _is_sail and self.kimi_k31:
+        if self._sail_native_small_heads_supported(
+            num_heads, head_dim, v_head_dim, q_dtype, kv_cache.dtype
+        ):
+            required_padding = num_heads
+        elif _is_sail and self.kimi_k31:
             required_padding = (
                 (num_heads + required_padding - 1) // required_padding
             ) * required_padding
@@ -4552,6 +4573,14 @@ class DeepseekSparseAttnBackend(
         if self.attn_dcp_size > 1 or (self.use_mha and not layer.loop_force_mla):
             return None
         if split:
+            return layer.tp_q_head_num
+        if self._sail_native_small_heads_supported(
+            layer.tp_q_head_num,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            self.kv_lora_rank,
+            torch.bfloat16,
+            self.kv_cache_dtype,
+        ):
             return layer.tp_q_head_num
         return flashmla_sparse_query_heads(layer.tp_q_head_num, self.device_sm_major)
 
